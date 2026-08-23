@@ -4,7 +4,7 @@
 
 **Your X bookmarks are a goldmine. This tool mines them.**
 
-Scrape every tweet you've ever bookmarked on X (Twitter) into a structured, searchable Markdown knowledge base — with article content, author threads, video transcripts, and AI categorization. All local. No API key required. Your cookies never leave your machine.
+Scrape every tweet you've ever bookmarked on X (Twitter) into a structured, searchable Markdown knowledge base and clean categorized JSON — with article content, author threads, video transcripts, and AI categorization. All local. No API key required. Your cookies never leave your machine.
 
 ---
 
@@ -105,6 +105,15 @@ to their current phase — with "this belongs in your pitch deck" callouts.
 
 ## What it produces
 
+The normal scrape and `--rebuild` command create two public exports:
+
+| File | Purpose |
+|---|---|
+| `bookmarks_output.md` | Human view with category links and collapsed bookmark details |
+| `bookmarks_output.json` | Clean, categorized data for people, scripts, and other tools |
+
+`bookmarks_progress.json` is separate internal resume state. Do not publish it or edit its structure.
+
 ```
 # X Bookmarks — Knowledge Base
 Last updated: 2026-07-02 14:31
@@ -130,7 +139,9 @@ Linked article: https://swyx.io/claude-code-tips
 ...
 ```
 
-Every section is browsable, searchable, and ready to feed to any AI for Q&A, summaries, or action plans.
+Each bookmark is collapsed under a clear title. Select it to show the full post, thread, transcript, and linked article. Scraped headings are escaped so they cannot damage the page outline.
+
+The JSON export groups bookmarks by category and uses clear field names such as `title`, `post_text`, `author_thread`, and `linked_articles`.
 
 ---
 
@@ -183,6 +194,8 @@ python bookmark_scraper.py --demo
 
 Generates `demo_output.md` with example data so you can see exactly what you'll get.
 
+You can also view the committed [example output](example_output.md) on GitHub.
+
 ---
 
 ## All commands
@@ -191,9 +204,10 @@ Generates `demo_output.md` with example data so you can see exactly what you'll 
 # Core
 python bookmark_scraper.py                     # Scrape / resume from where you left off
 python bookmark_scraper.py --reset             # Wipe progress and start fresh
-python bookmark_scraper.py --rebuild           # Rebuild markdown from saved data (instant)
+python bookmark_scraper.py --rebuild           # Rebuild organized Markdown + JSON (instant)
 python bookmark_scraper.py --debug             # Verbose output (add to any command)
 python bookmark_scraper.py --demo              # Preview output format without cookies
+python bookmark_scraper.py --doctor            # Check setup without changing files
 
 # Agent-native (zero API keys)
 python bookmark_scraper.py --raw               # Write bookmarks_raw.md for your AI to personalize
@@ -211,6 +225,7 @@ python bookmark_scraper.py --search "query"     # Semantic search by meaning
 python bookmark_scraper.py --gemini             # Scrape + Gemini categorization
 python bookmark_scraper.py --rebuild --gemini   # Rebuild with full Gemini re-categorization
 python bookmark_scraper.py --fix-unsure         # Re-categorize low-confidence entries only
+python bookmark_scraper.py --recategorize-other # Retry Other entries with local rules, no AI key
 
 # Daily automation (self-installing)
 python bookmark_scraper.py --schedule 10:00     # Install daily run at 10:00 AM
@@ -222,13 +237,14 @@ python bookmark_scraper.py --unschedule         # Remove the daily schedule
 
 | Flag | Requires | Output | Notes |
 |---|---|---|---|
-| *(none)* | xcookies.json | bookmarks_output.md | Scrape / resume |
+| *(none)* | xcookies.json | bookmarks_output.md + bookmarks_output.json | Scrape / resume |
 | `--raw` | existing scrape | bookmarks_raw.md | Uncategorized, agent-native. Run default scrape first. |
 | `--morning` | xcookies.json | bookmarks_output.md + bookmarks_raw.md | Scrape + raw refresh in one step. Designed for scheduled runs. |
-| `--rebuild` | existing scrape | bookmarks_output.md | Instant rebuild from saved data |
+| `--rebuild` | existing scrape | bookmarks_output.md + bookmarks_output.json | Instant rebuild from saved data |
 | `--view` | GEMINI_API_KEY | bookmarks_output.md | Shortcut for --rebuild --gemini |
 | `--gemini` | GEMINI_API_KEY | bookmarks_output.md | AI categorization via Gemini |
 | `--fix-unsure` | GEMINI_API_KEY | bookmarks_output.md | Re-categorize low-confidence only |
+| `--recategorize-other` | existing scrape | updates progress + both exports | Revisit only Other entries using local keywords and enriched content |
 | `--rescrape-articles` | existing scrape | updates progress | Re-fetch empty article links |
 | `--rescrape-replies` | existing scrape | updates progress | Backfill author threads |
 | `--transcribe-videos` | faster-whisper, yt-dlp | updates progress | GPU recommended; records no-audio/no-video/too-long statuses |
@@ -238,6 +254,7 @@ python bookmark_scraper.py --unschedule         # Remove the daily schedule
 | `--vision` | Ollama running | updates progress | Requires vision model (e.g. gemma3:12b) |
 | `--search "query"` | Ollama + nomic-embed | terminal output | Semantic search |
 | `--demo` | nothing | demo_output.md | Safe preview, no cookies |
+| `--doctor` | nothing | terminal | Validate Python, config, cookies, progress, and output paths |
 | `--reset` | — | — | Clears progress, starts fresh |
 | `--debug` | — | — | Verbose output, add to any command |
 | `--schedule [HH:MM]` | — | — | Install daily run (default 10:00). No admin needed. |
@@ -360,9 +377,12 @@ pip install pyyaml
 
 Copy `config.example.yaml` to `config.yaml` to customize paths, models, and categories:
 
+Install PyYAML before you use `config.yaml`: `pip install pyyaml`.
+
 ```yaml
 cookies_path: xcookies.json          # path to your cookie file
 output_path: bookmarks_output.md     # where to write the knowledge base
+json_output_path: bookmarks_output.json  # clean categorized JSON export
 whisper_model: medium                # tiny / base / small / medium / large-v3
 whisper_device: auto                 # auto (detects GPU/CPU) | cuda | cpu
 transcribe_max_seconds: 1800         # skip videos longer than 30 min (0 = no cap)
@@ -381,6 +401,14 @@ Copy `categories.example.json` to `categories.json` and define your own:
   "My Research": ["keyword one", "topic two"],
   "Work Projects": ["client name", "project keyword"]
 }
+```
+
+New bookmarks use two stages. The miner checks the post text first. If no keyword matches, it checks the thread, transcript, image analysis, and a limited part of linked content. Enriched content needs at least two matches, which keeps vague pages from overruling a clear post.
+
+After you update `categories.json`, apply new rules to fallback records without changing established categories:
+
+```bash
+python bookmark_scraper.py --recategorize-other
 ```
 
 ### Gemini AI categorization (optional)
@@ -501,7 +529,8 @@ X GraphQL API
     → fetch author's reply threads
     → keyword categorize (or Gemini if enabled, or skip for --raw)
     → save to bookmarks_progress.json (incremental)
-    → write bookmarks_output.md  (categorized)
+    → write bookmarks_output.md  (categorized, human view)
+    → write bookmarks_output.json (categorized, structured data)
     → write bookmarks_raw.md     (--raw: uncategorized, agent-native)
 ```
 
@@ -573,7 +602,7 @@ PRs welcome. Key areas where help is useful:
 
 - **Query ID resilience** — if X rotates IDs and auto-discovery fails, PRs with updated fallback IDs are the highest-value contribution
 - **Article extraction** — sites that return empty content (paywalls, aggressive JS)
-- **New output formats** — JSON export, Obsidian vault format, Notion import
+- **New output formats** — Obsidian vault format, Notion import, and other useful exports
 - **Bug reports** — open an issue with your Python version, OS, and `--debug` output
 
 Please do not submit PRs that add external API dependencies to the core scrape path. The zero-key default is a feature.

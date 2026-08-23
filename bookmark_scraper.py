@@ -9,8 +9,9 @@ No official API key needed. Your cookies never leave your machine.
 USAGE:
   python bookmark_scraper.py                   -- scrape / resume (adds new bookmarks)
   python bookmark_scraper.py --reset           -- wipe progress, start fresh
-  python bookmark_scraper.py --rebuild         -- rebuild markdown from saved data (instant)
+  python bookmark_scraper.py --rebuild         -- rebuild Markdown + clean JSON from saved data
   python bookmark_scraper.py --fix-unsure      -- re-categorize low-confidence entries via Gemini
+  python bookmark_scraper.py --recategorize-other -- retry only Other entries with local rules
   python bookmark_scraper.py --rescrape-articles  -- re-fetch articles that returned empty
   python bookmark_scraper.py --rescrape-replies   -- backfill author thread replies
   python bookmark_scraper.py --transcribe-videos  -- transcribe X native videos (GPU or CPU)
@@ -42,6 +43,7 @@ SETUP:
 """
 
 import html
+import importlib.util
 import json
 import os
 import re
@@ -81,6 +83,7 @@ def _load_config() -> dict:
     defaults = {
         "cookies_path": str(BASE_DIR / "xcookies.json"),
         "output_path": str(BASE_DIR / "bookmarks_output.md"),
+        "json_output_path": str(BASE_DIR / "bookmarks_output.json"),
         "progress_path": str(BASE_DIR / "bookmarks_progress.json"),
         "categories": None,          # None = use built-in defaults
         "gemini_model": "gemini-2.0-flash",
@@ -106,8 +109,8 @@ def _load_config() -> dict:
                 user_cfg = yaml.safe_load(f) or {}
             defaults.update({k: v for k, v in user_cfg.items() if v is not None})
         except ImportError:
-            # pyyaml not installed — silently use defaults
-            pass
+            print("[warn] config.yaml exists but PyYAML is not installed. Run: pip install pyyaml")
+            print("[warn] Using default settings for this run.")
         except Exception as e:
             print(f"[warn] Could not parse config.yaml: {e} — using defaults")
     return defaults
@@ -134,6 +137,7 @@ CONFIG = _load_config()
 
 COOKIES_JSON     = Path(CONFIG["cookies_path"])
 OUTPUT_MD        = Path(CONFIG["output_path"])
+OUTPUT_JSON      = Path(CONFIG["json_output_path"])
 PROGRESS_FILE    = Path(CONFIG["progress_path"])
 GEMINI_API_KEY   = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL     = CONFIG["gemini_model"]
@@ -233,6 +237,16 @@ _DEFAULT_CATEGORIES = {
         "ai workflow", "agentic", "mcp ", "function calling",
         "image prompt", "image generat", "hailuo",
         "token efficiency", "context window", "claude code",
+        "local llm", "qwen", "hugging face", "ai engineer", "ai fluent",
+        "open source agent", "hermes agent", "autoresearch", "notebooklm",
+        "prompting", "prompt:", "opus ", "gpt 5", "gpt-5", "gpt image",
+        "open source model", "open model", "kimi ", "machine learning",
+        "ml systems", "codex", "agent written", "self-improving agent",
+        "self-evolving", "nvidia ai", "model weights", "lora", "inference",
+        "quantiz", "agent harness", "loop engineering", "fable", "mythos",
+        "neural engine", "language model", "ai productivity", "robot",
+        "glm ", "nvfp4", "agents md", "self improvement loop", "mcp",
+        "ai-for-beginners",
     ],
     "Trading/Crypto": [
         "trade ", "trading", "crypto ", "bitcoin", " btc", " eth ",
@@ -243,6 +257,10 @@ _DEFAULT_CATEGORIES = {
         "support level", "resistance", "coinbase", "binance", "bybit",
         "kucoin", "degen", "ape in", "moonshot", "snipe", "copy trade",
         "yield", "airdrop", "presale", "ido ", "gem ", "100x", "alpha call",
+        "trader", "traders", "quant ", "quants", "signals", "indicator",
+        "win rate", "alpha ", "backtest", "pricing engine", "order book",
+        "market data", "token crash", "aged wallet", "kol behavior",
+        "on edge", "max extracting",
     ],
     "Content Creation": [
         "tiktok", "content creat", "viral", "creator economy", "video edit",
@@ -252,6 +270,9 @@ _DEFAULT_CATEGORIES = {
         "storytelling", "thumbnail", "algorithm", "niche", "audience",
         "personal brand", "influencer", "social media", "content strategy",
         "repurpose", "carousel",
+        "clipper", "reverse engineer any 15s video", "lip sync", "lipdub",
+        "brand guideline", "voice cloning", "ai girlfriend", "phone video",
+        "video into a full 3d", "creator",
     ],
     "Dev/Automation": [
         "api key", "api call", " bot ", "webhook", "telegram bot",
@@ -261,6 +282,10 @@ _DEFAULT_CATEGORIES = {
         "node.js", "fastapi", "flask ", "express ", "cron job",
         "scheduler", ".env", "docker", "environment variable",
         "rest api", "async ", "event listener", "polling",
+        "jailbreak", "virtual iphone", "decompil", "vibe code", "github",
+        "repo:", "ios app", "vs code", "website cloner", "web scraper",
+        "crawler", "plugin", "torrent", "codebase", "diagnostic log",
+        "3d experience prototype",
     ],
     "Web3/Blockchain Dev": [
         "solana", " sol ", "anchor ", "rust ", "smart contract", " nft",
@@ -280,6 +305,21 @@ _DEFAULT_CATEGORIES = {
         "self-help", "self-improv", "self-develop", "personal growth",
         "abundance mindset", "growth mindset", "confidence", "mindful",
         "meditat", "unlearn", "neural pathway", "subliminal", "rewire",
+        "cognitive motion", "not giving a", "neville goddard",
+        "learning blueprint", "learn any complex skill", "spaced repetition",
+        "feynman", "success requires action", "psychic abilities", "isochronic",
+    ],
+    "Health & Wellness": [
+        "nervous system", "burnout", "methylation", "magnesium",
+        "lactoferrin", "belly fat", "dopaminergic", "amphetamine",
+        "methylphenidate", "bupropion", "levodopa", "nicotine",
+        "bromantane", "aging", "telomere", "insulin sensitivity",
+        "cholesterol", "immune system", "muscle building", "biohacker",
+        "adhd", "medicine", "supplement",
+    ],
+    "Learning & Career": [
+        "career", "skills that will", "learn them for free", "curriculum",
+        "bootcamp", "masterclass", "education", "study guide",
     ],
     "Money/Finance": [
         "passive income", "side hustle", "income stream", "make money",
@@ -291,21 +331,41 @@ _DEFAULT_CATEGORIES = {
         "upwork", "fiverr", "consulting", "productiz", "cash flow",
         "money online", "online business", "digital product",
         "course ", "coaching", "sell ", "selling ", "sales ",
+        "remote worker", "remote work", "pay range", " jobs", "job ",
+        "salary", "per day", "pay you", "make $", "money that",
+        "buy what you sell",
     ],
 }
 
 
 def _resolve_categories() -> dict:
     """Return user-defined categories from config, or built-in defaults."""
+    def valid_categories(value) -> dict:
+        if not isinstance(value, dict):
+            return {}
+        return {
+            str(name): keywords
+            for name, keywords in value.items()
+            if not str(name).startswith("_")
+            and isinstance(keywords, list)
+            and all(isinstance(keyword, str) for keyword in keywords)
+        }
+
     user_cats = CONFIG.get("categories")
-    if user_cats and isinstance(user_cats, dict):
-        return user_cats
+    if user_cats:
+        cleaned = valid_categories(user_cats)
+        if cleaned:
+            return cleaned
+        print("[warn] config.yaml categories are invalid — using built-in defaults")
     # Try loading from categories.json next to script
     cats_json = BASE_DIR / "categories.json"
     if cats_json.exists():
         try:
             with open(cats_json, encoding="utf-8") as f:
-                return json.load(f)
+                cleaned = valid_categories(json.load(f))
+            if cleaned:
+                return cleaned
+            print("[warn] categories.json has no valid categories — using built-in defaults")
         except Exception as e:
             print(f"[warn] Could not load categories.json: {e} — using defaults")
     return _DEFAULT_CATEGORIES
@@ -327,6 +387,51 @@ def categorize(text: str) -> tuple:
                 scores[cat] += 1
     best = max(scores, key=scores.get)
     return (best, scores[best]) if scores[best] > 0 else ("Other", 0)
+
+
+def categorize_entry(entry: dict) -> tuple:
+    """Classify direct post text first, then use enriched content as a fallback."""
+    direct_text = entry.get("summary") or _post_text(entry)
+    category, score = categorize(direct_text)
+    if score > 0:
+        return category, score
+
+    parts = [
+        _post_text(entry),
+        entry.get("video_transcript", ""),
+        entry.get("image_analysis", ""),
+    ]
+    parts.extend(reply.get("text", "") for reply in entry.get("author_replies", []))
+    parts.extend(
+        f"{article.get('url', '')} {article.get('content', '')[:4000]}"
+        for article in entry.get("articles", [])
+    )
+    category, score = categorize("\n".join(part for part in parts if part))
+    if score >= 2:
+        dbg("enriched category fallback", {"category": category, "score": score, "id": entry.get("id")})
+        return category, score
+    return "Other", 0
+
+
+def recategorize_other(entries: list) -> int:
+    """Revisit only fallback records and keep all established categories unchanged."""
+    changed = 0
+    for entry in entries:
+        if entry.get("category") != "Other" and entry.get("score", 0) > 0:
+            continue
+        category, score = categorize_entry(entry)
+        if category == "Other":
+            continue
+        dbg("Other reclassified", {
+            "id": entry.get("id"),
+            "from": entry.get("category", "Other"),
+            "to": category,
+            "score": score,
+        })
+        entry["category"] = category
+        entry["score"] = score
+        changed += 1
+    return changed
 
 
 def categorize_with_gemini(entries: list, only_unsure: bool = False) -> list:
@@ -684,7 +789,7 @@ def transcribe_x_video(tweet_url: str, whisper_model=None) -> tuple:
             "--socket-timeout", str(socket_timeout),
             "--retries", str(retries),
             "--fragment-retries", str(fragment_retries),
-            "-f", "bestaudio/best",
+            "-f", "hls-audio-128000-Audio/hls-audio-64000-Audio/bestaudio/best",
             "-o", audio_path + ".%(ext)s",
             tweet_url,
         ]
@@ -723,6 +828,34 @@ def transcribe_x_video(tweet_url: str, whisper_model=None) -> tuple:
                     or "Stream map" in ffmpeg_error
                     or "matches no streams" in ffmpeg_error
                 ):
+                    # Distinguish genuinely silent video from format-selection failure.
+                    # Audio-only HLS formats have vcodec="none" in yt-dlp's JSON.
+                    # If such a format exists but we still got no audio, the download
+                    # picked the wrong format — retryable, not terminal.
+                    _fmt_cmd = [
+                        sys.executable, "-m", "yt_dlp",
+                        "--no-warnings", "-q", "--no-playlist",
+                        "--dump-single-json", "--skip-download",
+                        tweet_url,
+                    ]
+                    if cookies_txt:
+                        _fmt_cmd.insert(4, "--cookies")
+                        _fmt_cmd.insert(5, cookies_txt)
+                    try:
+                        _fmt_result = subprocess.run(
+                            _fmt_cmd, capture_output=True, text=True, timeout=60,
+                        )
+                        if _fmt_result.returncode == 0 and _fmt_result.stdout.strip():
+                            _fmt_meta = json.loads(_fmt_result.stdout)
+                            _has_audio_stream = any(
+                                f.get("vcodec") == "none"
+                                for f in _fmt_meta.get("formats", [])
+                            )
+                            if _has_audio_stream:
+                                dbg("ffmpeg no-audio but audio-only formats exist — format selection failed")
+                                return "", whisper_model, "audio_extract_failed"
+                    except Exception as _fmt_e:
+                        dbg("format availability check failed", str(_fmt_e))
                     return "", whisper_model, "no_audio"
                 return "", whisper_model, "ffmpeg_failed"
             try:
@@ -850,7 +983,8 @@ def _clean_display_text(value: str) -> str:
 
 
 def _tweet_title(item: dict) -> str:
-    full = _clean_display_text((item.get("full_text") or item.get("summary", "")).strip())
+    full = _clean_display_text((item.get("summary") or item.get("full_text", "")).strip())
+    full = re.sub(r"^\[(?:IMAGE|VIDEO)\]\s*", "", full, flags=re.IGNORECASE)
     before_json = full.split("{")[0].strip()
     for line in before_json.splitlines():
         line = line.strip()
@@ -859,12 +993,124 @@ def _tweet_title(item: dict) -> str:
     return (full[:80] + "...") if len(full) > 80 else full or "(no text)"
 
 
+def _safe_heading_text(value: str) -> str:
+    """Return one safe line for a Markdown heading or HTML summary."""
+    value = re.sub(r"\s+", " ", _clean_display_text(value or "")).strip()
+    return html.escape(value, quote=False)
+
+
+def _safe_table_text(value: str) -> str:
+    """Return one line that cannot split a Markdown table row."""
+    return _safe_heading_text(value).replace("|", "\\|")
+
+
+def _safe_markdown_body(value: str) -> str:
+    """Stop scraped text from changing the generated document structure."""
+    value = _clean_display_text(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    value = re.sub(r"<(?=\s*/?\s*details\b)", "&lt;", value, flags=re.IGNORECASE)
+    safe_lines = []
+    for line in value.splitlines():
+        # Escape headings, horizontal rules, and code fences at the start of a line.
+        # These often occur in scraped articles and otherwise corrupt the page outline.
+        match = re.match(r"^(\s{0,3})(#{1,6}\s|[-*_]{3,}\s*$|```|~~~)", line)
+        if match:
+            line = f"{match.group(1)}\\{line[len(match.group(1)):]}"
+        safe_lines.append(line)
+    return "\n".join(safe_lines)
+
+
+def _category_anchor(category: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", category.lower()).strip("-")
+    return f"category-{slug or 'other'}"
+
+
+def _ordered_categories(entries: list) -> list:
+    """Keep configured order, then preserve category names found in older data."""
+    configured = [category for category in ALL_CATS if category != "Other"]
+    observed = []
+    for entry in entries:
+        category = entry.get("category") or "Other"
+        if category != "Other" and category not in configured and category not in observed:
+            observed.append(category)
+    return configured + observed + ["Other"]
+
+
+def _post_text(item: dict) -> str:
+    """Return the post once, without old appended thread/transcript copies."""
+    value = (item.get("full_text") or item.get("summary", "")).strip()
+    for marker in ("\n\n--- THREAD ---\n\n", "\n\n--- VIDEO TRANSCRIPT ---\n\n"):
+        if marker in value:
+            value = value.split(marker, 1)[0].strip()
+    return _clean_display_text(value)
+
+
+def _public_bookmark(item: dict) -> dict:
+    """Create the stable, human-readable record used by the public JSON export."""
+    return {
+        "id": str(item.get("id", "")),
+        "title": _clean_display_text(_tweet_title(item)),
+        "author": item.get("author", ""),
+        "url": item.get("url", ""),
+        "category": item.get("category", "Other"),
+        "category_score": item.get("score", 0),
+        "is_video": bool(item.get("is_video")),
+        "post_text": _post_text(item),
+        "image_urls": item.get("image_urls", []),
+        "author_thread": [
+            {**reply, "text": _clean_display_text(reply.get("text", ""))}
+            for reply in item.get("author_replies", [])
+        ],
+        "video_transcript": _clean_display_text(item.get("video_transcript", "")),
+        "image_analysis": _clean_display_text(item.get("image_analysis", "")),
+        "linked_articles": [
+            {**article, "content": _clean_display_text(article.get("content", ""))}
+            for article in item.get("articles", [])
+        ],
+    }
+
+
+def write_json_export(entries: list, buckets: dict | None = None):
+    """Write a clean categorized export without changing resume-state data."""
+    if OUTPUT_JSON.resolve() in {PROGRESS_FILE.resolve(), OUTPUT_MD.resolve()}:
+        raise ValueError("json_output_path must differ from progress_path and output_path")
+
+    if buckets is None:
+        buckets = {c: [] for c in ALL_CATS}
+        for entry in entries:
+            category = entry.get("category", "Other")
+            buckets.setdefault(category if category in buckets else "Other", []).append(entry)
+
+    categories = []
+    for category in buckets:
+        items = buckets.get(category, [])
+        if items:
+            categories.append({
+                "name": category,
+                "count": len(items),
+                "bookmarks": [_public_bookmark(item) for item in items],
+            })
+
+    export = {
+        "schema_version": 1,
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "bookmark_count": len(entries),
+        "category_count": len(categories),
+        "categories": categories,
+    }
+    OUTPUT_JSON.parent.mkdir(parents=True, exist_ok=True)
+    with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
+        json.dump(export, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    dbg("JSON export", {"path": str(OUTPUT_JSON), "categories": len(categories), "bookmarks": len(entries)})
+    print(f"  [saved] {OUTPUT_JSON.name}")
+
+
 def write_markdown(entries: list):
-    buckets = {c: [] for c in ALL_CATS}
+    category_order = _ordered_categories(entries)
+    buckets = {c: [] for c in category_order}
     for e in entries:
         cat = e.get("category", "Other")
-        if cat not in buckets:
-            cat = "Other"
+        cat = cat if cat in buckets else "Other"
         buckets[cat].append(e)
 
     n_articles = sum(1 for e in entries if any(a.get("content") for a in e.get("articles", [])))
@@ -899,13 +1145,14 @@ def write_markdown(entries: list):
     ]
 
     lines += [
-        "## Contents\n\n",
-        "| Category | Count |\n",
-        "|---|---|\n",
+        "## Browse by category\n\n",
+        "| Category | Bookmarks |\n",
+        "|---|---:|\n",
     ]
-    for cat in ALL_CATS:
+    for cat in category_order:
         if buckets[cat]:
-            lines.append(f"| **{cat}** | {len(buckets[cat])} |\n")
+            anchor = _category_anchor(cat)
+            lines.append(f"| [{_safe_heading_text(cat)}](#{anchor}) | {len(buckets[cat])} |\n")
     lines.append("\n")
 
     video_entries = [e for e in entries if e.get("is_video")]
@@ -923,19 +1170,23 @@ def write_markdown(entries: list):
             )
             has_v_t = bool(e.get("video_transcript"))
             t_col = "YouTube" if has_yt_t else ("transcribed" if has_v_t else "missing")
+            author = _safe_table_text(str(e.get("author", "unknown")))
+            category = _safe_table_text(str(e.get("category", "Other")))
+            title = _safe_table_text(_tweet_title(e))
             lines.append(
-                f"| {i} | [@{e['author']}]({e['url']}) | {e.get('category', '?')} "
-                f"| {_tweet_title(e)} | {t_col} |\n"
+                f"| {i} | [@{author}]({e['url']}) | {category} | {title} | {t_col} |\n"
             )
         lines.append("\n")
 
     lines.append("---\n\n")
 
-    for cat in ALL_CATS:
+    for cat in category_order:
         items = buckets[cat]
         if not items:
             continue
-        lines.append(f"\n---\n\n## {cat} ({len(items)})\n\n")
+        anchor = _category_anchor(cat)
+        lines.append(f"\n---\n\n<a id=\"{anchor}\"></a>\n\n## {_safe_heading_text(cat)} ({len(items)})\n\n")
+        lines.append("Select a title to show the full post, thread, transcript, and linked content.\n\n")
 
         for item in items:
             tags = []
@@ -943,10 +1194,12 @@ def write_markdown(entries: list):
                 tags.append("VIDEO")
             if item.get("score", 1) == 0:
                 tags.append("LOW CONFIDENCE")
-            tag_str = "  |  " + "  |  ".join(tags) if tags else ""
-
-            lines.append(f"### @{item['author']}{tag_str}\n\n")
-            lines.append(f"{item['url']}\n\n")
+            tag_str = " · " + " · ".join(tags) if tags else ""
+            title = _safe_heading_text(_tweet_title(item))
+            author = _safe_heading_text(str(item.get("author", "unknown")))
+            lines.append("<details>\n")
+            lines.append(f"<summary><strong>{title}</strong> — @{author}{tag_str}</summary>\n\n")
+            lines.append(f"[Open the original post on X]({item['url']})\n\n")
 
             if item.get("is_video"):
                 has_yt_t = any(
@@ -960,13 +1213,10 @@ def write_markdown(entries: list):
                 else:
                     lines.append("_[X native video — no transcript yet; run --transcribe-videos]_\n\n")
 
-            full = (item.get("full_text") or item.get("summary", "")).strip()
-            if "\n\n--- THREAD ---\n\n" in full:
-                full = full.split("\n\n--- THREAD ---\n\n")[0].strip()
-            if "\n\n--- VIDEO TRANSCRIPT ---\n\n" in full:
-                full = full.split("\n\n--- VIDEO TRANSCRIPT ---\n\n")[0].strip()
+            full = _post_text(item)
             if full:
-                lines.append(f"{full}\n\n")
+                lines.append("**Post**\n\n")
+                lines.append(f"{_safe_markdown_body(full)}\n\n")
 
             author_replies = item.get("author_replies", [])
             if author_replies:
@@ -974,17 +1224,17 @@ def write_markdown(entries: list):
                 for idx, reply in enumerate(author_replies, 1):
                     reply_text = reply.get("text", "").strip()
                     if reply_text:
-                        lines.append(f"[{idx}] {reply_text}\n\n")
+                        lines.append(f"{idx}. {_safe_markdown_body(reply_text)}\n\n")
 
             video_transcript = (item.get("video_transcript") or "").strip()
             if video_transcript:
                 lines.append("**Video transcript:**\n\n")
-                lines.append(f"{video_transcript}\n\n")
+                lines.append(f"{_safe_markdown_body(video_transcript)}\n\n")
 
             image_analysis = (item.get("image_analysis") or "").strip()
             if image_analysis:
                 lines.append("**Image analysis:**\n\n")
-                lines.append(f"{image_analysis}\n\n")
+                lines.append(f"{_safe_markdown_body(image_analysis)}\n\n")
 
             for art in item.get("articles", []):
                 content = (art.get("content") or "").strip()
@@ -994,14 +1244,17 @@ def write_markdown(entries: list):
                 is_yt = "youtube.com" in art_url or "youtu.be" in art_url
                 label = "**YouTube transcript:**" if is_yt else "**Linked article:**"
                 lines.append(f"{label} {art_url}\n\n")
-                lines.append(f"{content}\n\n")
+                lines.append(f"{_safe_markdown_body(content)}\n\n")
 
-            lines.append("---\n\n")
+            lines.append("</details>\n\n")
 
     lines = [_clean_display_text(line) for line in lines]
+    OUTPUT_MD.parent.mkdir(parents=True, exist_ok=True)
     with open(OUTPUT_MD, "w", encoding="utf-8") as f:
         f.writelines(lines)
+    dbg("Markdown export", {"path": str(OUTPUT_MD), "lines": len(lines), "bookmarks": len(entries)})
     print(f"  [saved] {OUTPUT_MD.name}")
+    write_json_export(entries, buckets)
 
 
 # ─────────────────────────────────────────
@@ -1483,7 +1736,6 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
             if t["id"] in processed_ids:
                 continue
 
-            category, score = categorize(t["text"])
             summary = clean(t["text"]) if t["text"].strip() else "(no text)"
             if t["is_video"]:
                 summary = "[VIDEO] " + summary
@@ -1532,8 +1784,6 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
                 "id": t["id"],
                 "url": t["url"],
                 "author": t["author"],
-                "category": category,
-                "score": score,
                 "is_video": t["is_video"],
                 "summary": summary,
                 "full_text": full_text_with_thread,
@@ -1548,6 +1798,10 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
             elif video_transcript_status:
                 entry["video_transcript_status"] = video_transcript_status
                 entry["video_transcript_checked_at"] = datetime.utcnow().isoformat() + "Z"
+
+            category, score = categorize_entry(entry)
+            entry["category"] = category
+            entry["score"] = score
 
             entries.append(entry)
             processed_ids.add(t["id"])
@@ -2046,19 +2300,23 @@ def demo_mode():
             continue
         lines.append(f"\n## {cat} ({len(items)})\n\n")
         for item in items:
-            lines.append(f"### @{item['author']}\n\n")
-            lines.append(f"{item['url']}\n\n")
-            full = (item.get("full_text") or "").strip()
+            title = _safe_heading_text(_tweet_title(item))
+            author = _safe_heading_text(item["author"])
+            lines.append("<details>\n")
+            lines.append(f"<summary><strong>{title}</strong> — @{author}</summary>\n\n")
+            lines.append(f"[Open the original post on X]({item['url']})\n\n")
+            full = _post_text(item)
             if full:
-                lines.append(f"{full}\n\n")
+                lines.append(f"**Post**\n\n{_safe_markdown_body(full)}\n\n")
             for idx, reply in enumerate(item.get("author_replies", []), 1):
                 if idx == 1:
                     lines.append("**Author's thread:**\n\n")
-                lines.append(f"[{idx}] {reply.get('text', '')}\n\n")
+                lines.append(f"{idx}. {_safe_markdown_body(reply.get('text', ''))}\n\n")
             for art in item.get("articles", []):
                 if art.get("content"):
-                    lines.append(f"**Linked article:** {art['url']}\n\n{art['content']}\n\n")
-            lines.append("---\n\n")
+                    content = _safe_markdown_body(art["content"])
+                    lines.append(f"**Linked article:** {art['url']}\n\n{content}\n\n")
+            lines.append("</details>\n\n")
 
     with open(demo_output, "w", encoding="utf-8") as f:
         f.writelines(lines)
@@ -2374,6 +2632,84 @@ def cmd_schedule_status() -> None:
             print("[schedule-status] Run: python bookmark_scraper.py --schedule 10:00")
 
 
+def cmd_doctor() -> bool:
+    """Check first-run setup without making network requests or changing files."""
+    print("x-bookmark-miner setup check")
+    print("=" * 32)
+    problems = []
+
+    python_ok = sys.version_info >= (3, 10)
+    print(f"[{'OK' if python_ok else 'FIX'}] Python {sys.version.split()[0]} (3.10+ required)")
+    if not python_ok:
+        problems.append("Install Python 3.10 or later.")
+
+    config_path = BASE_DIR / "config.yaml"
+    if config_path.exists():
+        yaml_ok = importlib.util.find_spec("yaml") is not None
+        print(f"[{'OK' if yaml_ok else 'FIX'}] config.yaml found"
+              f"{' and PyYAML is installed' if yaml_ok else ', but PyYAML is missing'}")
+        if not yaml_ok:
+            problems.append("Run: pip install pyyaml")
+    else:
+        print("[OK] Default configuration active (config.yaml is optional)")
+
+    cookie_ok = False
+    if COOKIES_JSON.exists():
+        try:
+            raw = json.loads(COOKIES_JSON.read_text(encoding="utf-8"))
+            names = {cookie.get("name") for cookie in raw if isinstance(cookie, dict)}
+            missing = {"ct0", "auth_token"} - names
+            cookie_ok = not missing
+            if cookie_ok:
+                print(f"[OK] {COOKIES_JSON.name} contains the required X cookies")
+            else:
+                print(f"[FIX] {COOKIES_JSON.name} is missing: {', '.join(sorted(missing))}")
+                problems.append("Re-export fresh X cookies with Cookie-Editor in JSON format.")
+        except (OSError, json.JSONDecodeError, TypeError) as e:
+            print(f"[FIX] {COOKIES_JSON.name} is not valid Cookie-Editor JSON: {e}")
+            problems.append("Re-export fresh X cookies with Cookie-Editor in JSON format.")
+    elif importlib.util.find_spec("browser_cookie3") is not None:
+        cookie_ok = True
+        print("[OK] browser-cookie3 is installed; the scraper can try the browser profile")
+    else:
+        print(f"[FIX] No {COOKIES_JSON.name} file and browser-cookie3 is not installed")
+        problems.append(f"Export X cookies to {COOKIES_JSON.name}, or run: pip install browser-cookie3")
+
+    if PROGRESS_FILE.exists():
+        try:
+            progress = json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
+            count = len(progress.get("entries", []))
+            print(f"[OK] Resume data is valid ({count} bookmarks)")
+        except (OSError, json.JSONDecodeError, TypeError, AttributeError) as e:
+            print(f"[FIX] Resume data is invalid: {e}")
+            problems.append("Repair the progress file or use --reset to start again.")
+    else:
+        print("[OK] No resume data yet (normal for a first run)")
+
+    print(f"[OK] {len(CATEGORIES)} categories active")
+    print(f"[OK] Markdown output: {OUTPUT_MD.resolve()}")
+    print(f"[OK] JSON output: {OUTPUT_JSON.resolve()}")
+
+    optional = {
+        "better articles": "trafilatura",
+        "browser articles": "playwright",
+        "YouTube transcripts": "youtube_transcript_api",
+        "video transcripts": "faster_whisper",
+    }
+    available = [label for label, module in optional.items() if importlib.util.find_spec(module)]
+    print(f"[INFO] Optional features installed: {', '.join(available) if available else 'none'}")
+
+    print()
+    if problems:
+        print(f"Setup needs {len(problems)} fix(es):")
+        for problem in problems:
+            print(f"  - {problem}")
+        return False
+    if cookie_ok:
+        print("Setup is ready. Run: python bookmark_scraper.py")
+    return True
+
+
 # ─────────────────────────────────────────
 #  ENTRY POINT
 # ─────────────────────────────────────────
@@ -2387,9 +2723,10 @@ def main():
 Examples:
   python bookmark_scraper.py                     Scrape / resume
   python bookmark_scraper.py --reset             Wipe progress, start fresh
-  python bookmark_scraper.py --rebuild           Rebuild markdown instantly
+  python bookmark_scraper.py --rebuild           Rebuild organized Markdown + JSON
   python bookmark_scraper.py --rebuild --gemini  Rebuild + re-categorize with Gemini
   python bookmark_scraper.py --fix-unsure        Fix low-confidence categories with Gemini
+  python bookmark_scraper.py --recategorize-other Revisit Other entries with local rules
   python bookmark_scraper.py --rescrape-articles Re-fetch empty article links
   python bookmark_scraper.py --rescrape-replies  Backfill author thread replies
   python bookmark_scraper.py --transcribe-videos Transcribe X native videos
@@ -2398,16 +2735,19 @@ Examples:
   python bookmark_scraper.py --raw               Output bookmarks_raw.md (no AI key, agent-native)
   python bookmark_scraper.py --morning           Scrape + refresh bookmarks_raw.md (for scheduled runs)
   python bookmark_scraper.py --demo              Run without cookies, see example output
+  python bookmark_scraper.py --doctor            Check setup without changing anything
 
 Add --gemini to enable Gemini AI categorization (set GEMINI_API_KEY env var).
 Add --debug for verbose output.
         """,
     )
     parser.add_argument("--reset", action="store_true", help="Wipe progress and start fresh")
-    parser.add_argument("--rebuild", action="store_true", help="Rebuild markdown from saved data")
+    parser.add_argument("--rebuild", action="store_true", help="Rebuild organized Markdown and JSON from saved data")
     parser.add_argument("--view", action="store_true", help="Alias for --rebuild --gemini")
     parser.add_argument("--fix-unsure", action="store_true", dest="fix_unsure",
                         help="Re-categorize low-confidence entries with Gemini")
+    parser.add_argument("--recategorize-other", action="store_true", dest="recategorize_other",
+                        help="Revisit only Other entries with local keywords and enriched content")
     parser.add_argument("--rescrape-articles", action="store_true", dest="rescrape_articles",
                         help="Re-fetch article links that returned empty")
     parser.add_argument("--rescrape-replies", action="store_true", dest="rescrape_replies",
@@ -2437,6 +2777,8 @@ Add --debug for verbose output.
     parser.add_argument("--debug", action="store_true", help="Verbose debug output")
     parser.add_argument("--demo", action="store_true",
                         help="Run in demo mode without X cookies (shows example output)")
+    parser.add_argument("--doctor", action="store_true",
+                        help="Check setup without network requests or file changes")
     parser.add_argument(
         "--schedule",
         metavar="HH:MM",
@@ -2478,6 +2820,9 @@ Add --debug for verbose output.
         value = getattr(args, arg_name, None)
         if value is not None:
             CONFIG[config_key] = value
+
+    if args.doctor:
+        raise SystemExit(0 if cmd_doctor() else 1)
 
     # ── Scheduling commands (no cookies/progress file needed) ──
     if args.schedule_status:
@@ -2568,6 +2913,20 @@ Add --debug for verbose output.
         if PROGRESS_FILE.exists():
             PROGRESS_FILE.unlink()
             print("[reset] Progress cleared.\n")
+
+    if args.recategorize_other:
+        if not PROGRESS_FILE.exists():
+            print("[recategorize-other] No progress file found. Run the scraper first.")
+            return
+        with open(PROGRESS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        before = sum(1 for entry in data["entries"] if entry.get("category") == "Other")
+        changed = recategorize_other(data["entries"])
+        after = sum(1 for entry in data["entries"] if entry.get("category") == "Other")
+        save_progress(data)
+        write_markdown(data["entries"])
+        print(f"[recategorize-other] Reclassified {changed}/{before}. Other now has {after} bookmarks.")
+        return
 
     if args.rescrape_articles:
         if not PROGRESS_FILE.exists():
@@ -2734,7 +3093,8 @@ Add --debug for verbose output.
     n = len(entries)
     print(f"\n{'=' * 58}")
     print(f"  Done. {n} bookmarks scraped.")
-    print(f"  Output  ->  {OUTPUT_MD.name}")
+    print(f"  Markdown -> {OUTPUT_MD.resolve()}")
+    print(f"  JSON     -> {OUTPUT_JSON.resolve()}")
     print(f"  Re-run anytime to pick up new bookmarks.")
     print(f"{'=' * 58}\n")
 

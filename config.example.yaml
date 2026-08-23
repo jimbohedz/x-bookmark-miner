@@ -12,6 +12,11 @@ cookies_path: xcookies.json
 # Default: bookmarks_output.md
 output_path: bookmarks_output.md
 
+# Clean categorized JSON for people and other tools to read.
+# This is separate from bookmarks_progress.json, which is internal resume state.
+# Default: bookmarks_output.json
+json_output_path: bookmarks_output.json
+
 # Where to save scraping progress (enables incremental resume)
 # Default: bookmarks_progress.json
 progress_path: bookmarks_progress.json
