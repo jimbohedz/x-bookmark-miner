@@ -52,6 +52,12 @@ ollama_url: http://localhost:11434
 # Run: ollama pull gemma3:12b
 vision_model: gemma3:12b
 
+# Exact local copies of tweet, author-thread, and linked-article images.
+# Downloads keep the original bytes and reject non-image responses.
+assets_path: bookmark_assets
+image_max_bytes: 25000000
+image_timeout_seconds: 30
+
 # Polite delay between X API calls (seconds). Don't go below 1.0.
 delay_seconds: 1.5
 

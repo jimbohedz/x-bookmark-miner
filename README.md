@@ -4,7 +4,7 @@
 
 **Your X bookmarks are a goldmine. This tool mines them.**
 
-Scrape every tweet you've ever bookmarked on X (Twitter) into a structured, searchable Markdown knowledge base and clean categorized JSON — with article content, author threads, video transcripts, and AI categorization. All local. No API key required. Your cookies never leave your machine.
+Scrape every tweet you've ever bookmarked on X (Twitter) into a structured, searchable Markdown knowledge base and clean categorized JSON — with exact local image copies, article content, author threads, video transcripts, and AI categorization. All local. No API key required. Your cookies never leave your machine.
 
 ---
 
@@ -111,6 +111,7 @@ The normal scrape and `--rebuild` command create two public exports:
 |---|---|
 | `bookmarks_output.md` | Human view with category links and collapsed bookmark details |
 | `bookmarks_output.json` | Clean, categorized data for people, scripts, and other tools |
+| `bookmark_assets/` | Exact image files from posts, author threads, and article content |
 
 `bookmarks_progress.json` is separate internal resume state. Do not publish it or edit its structure.
 
@@ -158,6 +159,7 @@ The JSON export groups bookmarks by category and uses clear field names such as 
 | **AI categorization (optional)** | Gemini for smart categorization, keyword fallback if no API key |
 | **Local semantic search** | Embed your bookmarks with nomic-embed-text (Ollama) and search by meaning |
 | **Image analysis** | Extract text from infographic screenshots via local Ollama vision model |
+| **Exact image archive** | Save unchanged tweet, author-thread, and article-content image bytes with SHA-256 hashes |
 | **Incremental resume** | Never re-scrapes. Ctrl+C safe. Saves every 5 entries. |
 | **Custom categories** | Bring your own `categories.json` |
 
@@ -218,6 +220,7 @@ python bookmark_scraper.py --rescrape-articles  # Re-fetch article links that re
 python bookmark_scraper.py --rescrape-replies   # Backfill author thread replies
 python bookmark_scraper.py --transcribe-videos  # Transcribe X native videos
 python bookmark_scraper.py --transcribe-videos --transcribe-max-seconds 1800  # Skip long videos
+python bookmark_scraper.py --download-images    # Backfill exact images for existing bookmarks
 python bookmark_scraper.py --vision             # Analyze images via local Ollama vision model
 python bookmark_scraper.py --search "query"     # Semantic search by meaning
 
@@ -251,6 +254,7 @@ python bookmark_scraper.py --unschedule         # Remove the daily schedule
 | `--transcribe-max-seconds N` | with `--transcribe-videos` | updates progress | Skip long videos instead of blocking the queue. Default is 1800; use 0 for no cap |
 | `--transcribe-limit N` | with `--transcribe-videos` | updates progress | Batch transcription safely |
 | `--retry-transcribe-skips` | with `--transcribe-videos` | updates progress | Retry videos previously marked no-audio/no-video/empty/too long |
+| `--download-images` | existing scrape | bookmark_assets + exports | Backfill exact tweet, author-thread, and article-content images |
 | `--vision` | Ollama running | updates progress | Requires vision model (e.g. gemma3:12b) |
 | `--search "query"` | Ollama + nomic-embed | terminal output | Semantic search |
 | `--demo` | nothing | demo_output.md | Safe preview, no cookies |
@@ -389,6 +393,9 @@ transcribe_max_seconds: 1800         # skip videos longer than 30 min (0 = no ca
 transcribe_limit: 0                  # max videos per run (0 = no limit)
 ollama_url: http://localhost:11434   # local Ollama server
 vision_model: gemma3:12b             # for image analysis
+assets_path: bookmark_assets         # exact local image archive
+image_max_bytes: 25000000            # reject larger image responses
+image_timeout_seconds: 30            # per-image request timeout
 delay_seconds: 1.5                   # polite delay between API calls
 ```
 
@@ -527,6 +534,7 @@ X GraphQL API
     → parse tweets (text, media, author)
     → expand t.co links → scrape linked articles
     → fetch author's reply threads
+    → copy exact post/thread/article images into bookmark_assets/
     → keyword categorize (or Gemini if enabled, or skip for --raw)
     → save to bookmarks_progress.json (incremental)
     → write bookmarks_output.md  (categorized, human view)

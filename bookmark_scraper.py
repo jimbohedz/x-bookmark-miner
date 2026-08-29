@@ -16,6 +16,7 @@ USAGE:
   python bookmark_scraper.py --rescrape-replies   -- backfill author thread replies
   python bookmark_scraper.py --transcribe-videos  -- transcribe X native videos (GPU or CPU)
      Optional: --transcribe-limit N --transcribe-max-seconds N --retry-transcribe-skips
+  python bookmark_scraper.py --download-images    -- backfill exact tweet/thread/article images
   python bookmark_scraper.py --vision             -- analyze images via local Ollama vision model
   python bookmark_scraper.py --search "query"     -- semantic search bookmarks by meaning
   python bookmark_scraper.py --raw                -- output bookmarks_raw.md (uncategorized,
@@ -43,15 +44,19 @@ SETUP:
 """
 
 import html
+import hashlib
 import importlib.util
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import time
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 import requests
 
@@ -98,6 +103,9 @@ def _load_config() -> dict:
         "transcribe_fragment_retries": 1,
         "ollama_url": "http://localhost:11434",
         "vision_model": "gemma3:12b",
+        "assets_path": str(BASE_DIR / "bookmark_assets"),
+        "image_max_bytes": 25_000_000,
+        "image_timeout_seconds": 30,
         "delay_seconds": 1.5,
         "max_bookmarks": 9999,
     }
@@ -143,6 +151,7 @@ GEMINI_API_KEY   = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL     = CONFIG["gemini_model"]
 OLLAMA_URL       = CONFIG["ollama_url"]
 VISION_MODEL     = CONFIG["vision_model"]
+ASSETS_DIR       = Path(CONFIG["assets_path"])
 DELAY_S          = float(CONFIG["delay_seconds"])
 MAX_BOOKMARKS    = int(CONFIG["max_bookmarks"])
 PER_PAGE         = 20
@@ -555,6 +564,232 @@ def clean(text: str, maxlen: int = 220) -> str:
 _TCO_RE = re.compile(r'https?://t\.co/[A-Za-z0-9]+')
 _SKIP_HOSTS = {"x.com", "twitter.com", "t.co", "mobile.twitter.com"}
 _X_ARTICLE_RE = re.compile(r'https?://(?:x|twitter)\.com/i/article/')
+_IMAGE_TYPES = {
+    "image/jpeg": ("jpg", lambda b: b.startswith(b"\xff\xd8\xff")),
+    "image/png": ("png", lambda b: b.startswith(b"\x89PNG\r\n\x1a\n")),
+    "image/gif": ("gif", lambda b: b.startswith((b"GIF87a", b"GIF89a"))),
+    "image/webp": ("webp", lambda b: len(b) >= 12 and b[:4] == b"RIFF" and b[8:12] == b"WEBP"),
+    "image/avif": ("avif", lambda b: len(b) >= 12 and b[4:8] == b"ftyp" and b[8:12] in (b"avif", b"avis")),
+}
+
+
+class _ArticleImageParser(HTMLParser):
+    """Collect hero images and images inside article/main content only."""
+
+    def __init__(self, base_url: str):
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.article_depth = 0
+        self.main_depth = 0
+        self.hero_urls: list[str] = []
+        self.article_urls: list[str] = []
+        self.main_urls: list[str] = []
+
+    @property
+    def urls(self) -> list[str]:
+        return self.hero_urls + (self.article_urls or self.main_urls)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if tag == "article":
+            self.article_depth += 1
+        elif tag == "main":
+            self.main_depth += 1
+        if tag == "meta" and values.get("content"):
+            key = (values.get("property") or values.get("name") or "").lower()
+            if key in ("og:image", "og:image:secure_url", "twitter:image"):
+                self.hero_urls.append(values["content"] or "")
+        if tag in ("img", "source") and (self.article_depth or self.main_depth):
+            source = values.get("src") or values.get("data-src") or values.get("data-original")
+            if not source and values.get("srcset"):
+                source = (values["srcset"] or "").rsplit(",", 1)[-1].strip().split(" ", 1)[0]
+            if source:
+                (self.article_urls if self.article_depth else self.main_urls).append(source)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "article" and self.article_depth:
+            self.article_depth -= 1
+        elif tag == "main" and self.main_depth:
+            self.main_depth -= 1
+
+
+def _normalize_image_urls(urls: list[str], base_url: str) -> list[str]:
+    result = []
+    for raw in urls:
+        url = urljoin(base_url, html.unescape(str(raw).strip()))
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            continue
+        clean = parsed._replace(fragment="").geturl()
+        if clean not in result:
+            result.append(clean)
+    return result
+
+
+def extract_article_image_urls(raw_html: str, base_url: str) -> list[str]:
+    parser = _ArticleImageParser(base_url)
+    try:
+        parser.feed(raw_html or "")
+    except Exception as e:
+        dbg("article image parse failed", str(e))
+    return _normalize_image_urls(parser.urls, base_url)
+
+
+def _asset_path(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(BASE_DIR.resolve()).as_posix()
+    except ValueError:
+        return str(path.resolve())
+
+
+def _is_public_http_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username:
+        return False
+    try:
+        addresses = {
+            item[4][0]
+            for item in socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
+        }
+        return bool(addresses) and all(ipaddress.ip_address(address).is_global for address in addresses)
+    except (OSError, ValueError):
+        return False
+
+
+def _original_x_image_url(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.hostname != "pbs.twimg.com" or not parsed.path.startswith("/media/"):
+        return url
+    query = parse_qs(parsed.query)
+    image_format = (query.get("format") or [Path(parsed.path).suffix.lstrip(".")])[0]
+    if not image_format:
+        return url
+    return parsed._replace(query=urlencode({"format": image_format, "name": "orig"})).geturl()
+
+
+def download_image(url: str, target_dir: Path, index: int, referrer: str = "") -> dict | None:
+    """Save unchanged image bytes after type and size checks."""
+    source_url = url
+    url = _original_x_image_url(url)
+    max_bytes = _int_config("image_max_bytes", 25_000_000, minimum=1)
+    timeout = _int_config("image_timeout_seconds", 30, minimum=1)
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if referrer:
+        headers["Referer"] = referrer
+    try:
+        for _redirect in range(6):
+            if not _is_public_http_url(url):
+                raise ValueError("URL does not resolve to a public HTTP(S) address")
+            response = requests.get(
+                url,
+                stream=True,
+                timeout=timeout,
+                headers=headers,
+                allow_redirects=False,
+            )
+            if response.is_redirect or response.is_permanent_redirect:
+                location = response.headers.get("Location", "")
+                response.close()
+                if not location:
+                    raise ValueError("redirect has no location")
+                url = urljoin(url, location)
+                continue
+            break
+        else:
+            raise ValueError("too many redirects")
+        with response:
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+            if content_type not in _IMAGE_TYPES:
+                raise ValueError(f"unsupported content type: {content_type or 'missing'}")
+            declared = int(response.headers.get("Content-Length") or 0)
+            if declared > max_bytes:
+                raise ValueError(f"declared size {declared} exceeds {max_bytes}")
+            data = bytearray()
+            for chunk in response.iter_content(64 * 1024):
+                data.extend(chunk)
+                if len(data) > max_bytes:
+                    raise ValueError(f"download exceeds {max_bytes} bytes")
+    except Exception as e:
+        dbg("image download failed", f"{url} :: {e}")
+        return None
+
+    extension, matches_magic = _IMAGE_TYPES[content_type]
+    if not matches_magic(data):
+        dbg("image skipped: signature mismatch", url)
+        return None
+    digest = hashlib.sha256(data).hexdigest()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    path = target_dir / f"{index:02d}_{digest[:12]}.{extension}"
+    if not path.exists():
+        temporary = path.with_suffix(path.suffix + ".part")
+        try:
+            temporary.write_bytes(data)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    dbg("image saved", {"url": url, "path": str(path), "bytes": len(data), "sha256": digest})
+    return {
+        "url": source_url,
+        **({"download_url": url} if url != source_url else {}),
+        "local_path": _asset_path(path),
+        "sha256": digest,
+        "bytes": len(data),
+        "content_type": content_type,
+    }
+
+
+def _entry_image_sources(entry: dict) -> list[dict]:
+    reply_sources = {
+        url: index
+        for index, reply in enumerate(entry.get("author_replies", []), 1)
+        for url in reply.get("image_urls", [])
+    }
+    sources = []
+    for url in entry.get("image_urls", []):
+        reply_index = reply_sources.get(url)
+        sources.append({
+            "url": url,
+            "source": "author_thread" if reply_index else "tweet",
+            "reply_index": reply_index,
+            "referrer": entry.get("url", ""),
+        })
+    for article_index, article in enumerate(entry.get("articles", []), 1):
+        for url in article.get("image_urls", []):
+            sources.append({
+                "url": url,
+                "source": "article",
+                "article_index": article_index,
+                "article_url": article.get("url", ""),
+                "referrer": article.get("url", ""),
+            })
+    unique = []
+    seen = set()
+    for source in sources:
+        if source["url"] not in seen:
+            seen.add(source["url"])
+            unique.append(source)
+    return unique
+
+
+def download_entry_images(entry: dict) -> tuple[int, int]:
+    existing = {asset.get("url"): asset for asset in entry.get("image_assets", [])}
+    assets = []
+    attempted = saved = 0
+    bookmark_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(entry.get("id", "unknown")))
+    for index, source in enumerate(_entry_image_sources(entry), 1):
+        old = existing.get(source["url"])
+        if old and (BASE_DIR / old.get("local_path", "")).is_file():
+            assets.append(old)
+            continue
+        attempted += 1
+        asset = download_image(source["url"], ASSETS_DIR / bookmark_id, index, source.get("referrer", ""))
+        if asset:
+            asset.update({key: value for key, value in source.items() if key not in ("url", "referrer") and value})
+            assets.append(asset)
+            saved += 1
+    entry["image_assets"] = assets
+    return attempted, saved
 
 
 def _expand_url(url: str) -> str:
@@ -598,13 +833,13 @@ def fetch_youtube_transcript(url: str) -> str:
         return ""
 
 
-def fetch_x_article_playwright(url: str) -> str:
-    """Fetch a JS-rendered X article via Playwright + saved cookies."""
+def fetch_x_article_playwright(url: str) -> tuple[str, list[str]]:
+    """Fetch text and content images from a JS-rendered X article."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         print("  [playwright] Not installed. Run: pip install playwright && playwright install chromium")
-        return ""
+        return "", []
 
     cookies = []
     if COOKIES_JSON.exists():
@@ -629,7 +864,7 @@ def fetch_x_article_playwright(url: str) -> str:
 
     if not cookies:
         dbg("playwright: no cookies — cannot authenticate")
-        return ""
+        return "", []
 
     try:
         with sync_playwright() as p:
@@ -671,16 +906,27 @@ def fetch_x_article_playwright(url: str) -> str:
                 except Exception:
                     pass
 
+            try:
+                image_urls = page.locator(
+                    "meta[property='og:image'], meta[name='twitter:image'], "
+                    "[data-testid='article-content'] img, article img"
+                ).evaluate_all(
+                    "els => els.map(el => el.content || el.currentSrc || el.src).filter(Boolean)"
+                )
+                image_urls = _normalize_image_urls(image_urls, page.url)
+            except Exception as e:
+                dbg("playwright image extraction failed", str(e))
+                image_urls = []
             browser.close()
 
             if content:
                 lines = [l.strip() for l in content.splitlines() if l.strip()]
                 content = "\n".join(l for l in lines if len(l) > 15)
 
-            return content.strip()
+            return content.strip(), image_urls
     except Exception as e:
         dbg("playwright exception", str(e))
-        return ""
+        return "", []
 
 
 def _detect_whisper_device() -> str:
@@ -898,21 +1144,21 @@ def transcribe_x_video(tweet_url: str, whisper_model=None) -> tuple:
 
 
 def fetch_article(url: str) -> tuple:
-    """Returns (real_url, content_text). Tries trafilatura, falls back to basic scrape."""
+    """Return (real_url, content_text, article_image_urls)."""
     real_url = _expand_url(url)
     host = urlparse(real_url).netloc.lstrip("www.")
 
     if "youtube.com" in host or "youtu.be" in host:
         transcript = fetch_youtube_transcript(real_url)
         if transcript:
-            return real_url, transcript
+            return real_url, transcript, []
 
     if _X_ARTICLE_RE.search(real_url):
-        content = fetch_x_article_playwright(real_url)
-        return real_url, content
+        content, image_urls = fetch_x_article_playwright(real_url)
+        return real_url, content, image_urls
 
     if any(skip in host for skip in _SKIP_HOSTS):
-        return real_url, ""
+        return real_url, "", []
 
     try:
         try:
@@ -920,7 +1166,7 @@ def fetch_article(url: str) -> tuple:
             downloaded = trafilatura.fetch_url(real_url)
             text = trafilatura.extract(downloaded, include_comments=False, include_tables=False)
             if text:
-                return real_url, text.strip()
+                return real_url, text.strip(), extract_article_image_urls(downloaded or "", real_url)
         except ImportError:
             pass
         r = requests.get(real_url, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
@@ -928,10 +1174,10 @@ def fetch_article(url: str) -> tuple:
             text = _html_to_text(r.text)
             if len(text) > 10000:
                 text = text[:10000] + "\n\n... [truncated — pip install trafilatura for full extraction]"
-            return real_url, text
+            return real_url, text, extract_article_image_urls(r.text, r.url)
     except Exception as e:
         dbg("fetch_article exception", str(e))
-    return real_url, ""
+    return real_url, "", []
 
 
 # ─────────────────────────────────────────
@@ -1056,6 +1302,7 @@ def _public_bookmark(item: dict) -> dict:
         "is_video": bool(item.get("is_video")),
         "post_text": _post_text(item),
         "image_urls": item.get("image_urls", []),
+        "image_assets": item.get("image_assets", []),
         "author_thread": [
             {**reply, "text": _clean_display_text(reply.get("text", ""))}
             for reply in item.get("author_replies", [])
@@ -1217,6 +1464,19 @@ def write_markdown(entries: list):
             if full:
                 lines.append("**Post**\n\n")
                 lines.append(f"{_safe_markdown_body(full)}\n\n")
+
+            image_assets = item.get("image_assets", [])
+            if image_assets:
+                lines.append("**Saved images:**\n\n")
+                for image_index, asset in enumerate(image_assets, 1):
+                    source = str(asset.get("source", "tweet")).replace("_", " ")
+                    local_path = Path(str(asset.get("local_path", "")))
+                    if not local_path.is_absolute():
+                        local_path = BASE_DIR / local_path
+                    relative_path = os.path.relpath(local_path, OUTPUT_MD.parent).replace("\\", "/")
+                    label = f"{source.title()} image {image_index}"
+                    lines.append(f"[{label} source]({asset.get('url', '')})  \n")
+                    lines.append(f"![{label}](<{relative_path}>)\n\n")
 
             author_replies = item.get("author_replies", [])
             if author_replies:
@@ -1743,8 +2003,13 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
             tco_urls = _TCO_RE.findall(t["text"])
             articles = []
             for tco in tco_urls:
-                real_url, content = fetch_article(tco)
-                articles.append({"url": real_url, "content": content})
+                real_url, content, article_images = fetch_article(tco)
+                articles.append({
+                    "url": real_url,
+                    "content": content,
+                    "image_urls": article_images,
+                    "image_scan_complete": True,
+                })
 
             author_replies = []
             if tweetdetail_qid:
@@ -1791,6 +2056,7 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
                 "author_replies": author_replies,
                 "image_urls": all_image_urls,
             }
+            image_attempted, images_saved = download_entry_images(entry)
             if video_transcript:
                 entry["video_transcript"] = video_transcript
                 entry["video_transcript_status"] = "ok"
@@ -1809,9 +2075,10 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
             vid = " [VID]" if t["is_video"] else ""
             unc = " [?]" if score == 0 else ""
             scraped = f"  ({sum(1 for a in articles if a['content'])}/{len(articles)} links)" if articles else ""
+            image_note = f"  [{images_saved}/{image_attempted} images saved]" if image_attempted else ""
             replies_note = f"  (+{len(author_replies)} replies)" if author_replies else ""
             transcript_note = f"  [transcribed {len(video_transcript)} chars]" if video_transcript else ""
-            print(f"  [{len(entries):03d}]  @{t['author']:<22}  ->  {category}{vid}{unc}{scraped}{replies_note}{transcript_note}")
+            print(f"  [{len(entries):03d}]  @{t['author']:<22}  ->  {category}{vid}{unc}{scraped}{image_note}{replies_note}{transcript_note}")
 
             if len(entries) % 5 == 0:
                 progress["processed_ids"] = list(processed_ids)
@@ -1851,7 +2118,7 @@ def rescrape_articles(progress: dict) -> tuple:
         for tco in tco_in_text:
             expanded = _expand_url(tco)
             if _X_ARTICLE_RE.search(expanded) and expanded not in known_urls:
-                articles.append({"url": expanded, "content": ""})
+                articles.append({"url": expanded, "content": "", "image_urls": [], "image_scan_complete": False})
                 known_urls.add(expanded)
 
         for j, art in enumerate(articles):
@@ -1859,7 +2126,9 @@ def rescrape_articles(progress: dict) -> tuple:
             if not art.get("content") and _X_ARTICLE_RE.search(art_url):
                 n_tried += 1
                 print(f"  [{i+1:03d}] {art_url}")
-                content = fetch_x_article_playwright(art_url)
+                content, image_urls = fetch_x_article_playwright(art_url)
+                entries[i]["articles"][j]["image_urls"] = image_urls
+                entries[i]["articles"][j]["image_scan_complete"] = True
                 if content:
                     entries[i]["articles"][j]["content"] = content
                     n_fixed += 1
@@ -1872,6 +2141,40 @@ def rescrape_articles(progress: dict) -> tuple:
 
     progress["entries"] = entries
     return progress, n_tried, n_fixed
+
+
+def download_all_images(progress: dict) -> tuple[dict, int, int, int]:
+    entries = progress["entries"]
+    article_scans = attempted = saved = 0
+    print("\n[images] Extracting article images and saving exact image bytes...\n")
+    try:
+        for index, entry in enumerate(entries, 1):
+            for article in entry.get("articles", []):
+                if article.get("image_scan_complete"):
+                    continue
+                real_url, content, image_urls = fetch_article(article.get("url", ""))
+                article["url"] = real_url
+                if content and not article.get("content"):
+                    article["content"] = content
+                article["image_urls"] = image_urls
+                article["image_scan_complete"] = True
+                article_scans += 1
+            entry_attempted, entry_saved = download_entry_images(entry)
+            attempted += entry_attempted
+            saved += entry_saved
+            if entry_attempted or DEBUG:
+                print(
+                    f"  [{index:04d}/{len(entries):04d}] @{entry.get('author', 'unknown')}: "
+                    f"{entry_saved}/{entry_attempted} new images saved"
+                )
+            if index % 5 == 0:
+                save_progress(progress)
+    except KeyboardInterrupt:
+        save_progress(progress)
+        print("\n[images] Interrupted; completed images and article scans are saved.")
+        raise
+    progress["entries"] = entries
+    return progress, article_scans, attempted, saved
 
 
 def rescrape_replies(session, tweetdetail_qid: str, progress: dict) -> tuple:
@@ -2730,6 +3033,7 @@ Examples:
   python bookmark_scraper.py --rescrape-articles Re-fetch empty article links
   python bookmark_scraper.py --rescrape-replies  Backfill author thread replies
   python bookmark_scraper.py --transcribe-videos Transcribe X native videos
+  python bookmark_scraper.py --download-images   Backfill exact tweet/thread/article images
   python bookmark_scraper.py --vision            Analyze images via local Ollama model
   python bookmark_scraper.py --search "query"    Semantic search your bookmarks
   python bookmark_scraper.py --raw               Output bookmarks_raw.md (no AI key, agent-native)
@@ -2766,6 +3070,8 @@ Add --debug for verbose output.
                         help="yt-dlp socket timeout for X video requests")
     parser.add_argument("--retry-transcribe-skips", action="store_true",
                         help="Retry videos previously marked no_audio/no_video/empty/too long")
+    parser.add_argument("--download-images", action="store_true", dest="download_images",
+                        help="Backfill exact tweet, author-thread, and article images")
     parser.add_argument("--vision", action="store_true",
                         help="Analyze images via local Ollama vision model")
     parser.add_argument("--search", metavar="QUERY", nargs="?", const="",
@@ -2961,6 +3267,24 @@ Add --debug for verbose output.
         save_progress(data)
         write_markdown(data["entries"])
         print(f"\n[rescrape-replies] Done. {n_found}/{n_tried} entries got thread replies.")
+        return
+
+    if args.download_images:
+        if not PROGRESS_FILE.exists():
+            print("[images] No progress file found. Run the scraper first.")
+            return
+        with open(PROGRESS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        try:
+            data, article_scans, attempted, saved = download_all_images(data)
+        except KeyboardInterrupt:
+            return
+        save_progress(data)
+        write_markdown(data["entries"])
+        print(
+            f"\n[images] Done. {saved}/{attempted} new images saved; "
+            f"{article_scans} linked articles scanned."
+        )
         return
 
     if args.vision:
