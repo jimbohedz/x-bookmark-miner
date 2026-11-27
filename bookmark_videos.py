@@ -36,6 +36,23 @@ def youtube_id(url):
     return key if re.fullmatch(r"[\w-]{11}", key, re.ASCII) else ""
 
 
+def _caption_error(exc):
+    # The library wraps HTTP errors and leaves the response on the original error.
+    for error in (exc, exc.__cause__, exc.__context__):
+        code = getattr(getattr(error, "response", None), "status_code", None)
+        if code == 429:
+            return "rate_limited"
+        if code in {401, 403, 407, 451}:
+            return "access_denied"
+    return {
+        "VideoUnplayable": "video_unplayable", "VideoUnavailable": "video_unavailable",
+        "TranscriptsDisabled": "captions_disabled", "NoTranscriptFound": "no_captions",
+        "RequestBlocked": "request_blocked", "IpBlocked": "request_blocked",
+        "TooManyRequests": "rate_limited", "AgeRestricted": "access_denied",
+        "PoTokenRequired": "access_denied", "FailedToCreateConsentCookie": "access_denied",
+    }.get(type(exc).__name__, "caption_fetch_failed")
+
+
 def read_captions(key, api_type=None):
     try:
         if api_type is None:
@@ -46,24 +63,28 @@ def read_captions(key, api_type=None):
             tracks = list(api_type.list_transcripts(key))
         # Prefer English captions, then use the video's available language.
         tracks.sort(key=lambda t: (t.language_code.split("-")[0] != "en", t.is_generated))
+        status = "no_captions"
         for track in tracks:
-            rows = track.fetch()
-            text = " ".join(html.unescape(
-                r["text"] if isinstance(r, dict) else r.text
-            ).strip() for r in rows).strip()
+            try:
+                rows = track.fetch()
+                text = " ".join(html.unescape(
+                    r["text"] if isinstance(r, dict) else r.text
+                ).strip() for r in rows).strip()
+            except Exception as exc:
+                reason = _caption_error(exc)
+                if reason not in {"caption_fetch_failed", "no_captions"}:
+                    return {"transcript_status": reason}
+                if reason == "caption_fetch_failed":
+                    status = reason
+                continue
             if text:
                 kind = "automatic" if track.is_generated else "manual"
                 return {"transcript_text": text, "transcript_status": "ok",
                         "transcript_source": f"youtube:{kind}:{track.language_code}"}
-        status = "no_captions"
     except ImportError:
         status = "caption_api_missing"
     except Exception as exc:
-        status = {
-            "TranscriptsDisabled": "captions_disabled", "NoTranscriptFound": "no_captions",
-            "VideoUnavailable": "video_unavailable", "RequestBlocked": "request_blocked",
-            "IpBlocked": "request_blocked", "TooManyRequests": "rate_limited",
-        }.get(type(exc).__name__, "caption_fetch_failed")
+        status = _caption_error(exc)
     return {"transcript_status": status}
 
 

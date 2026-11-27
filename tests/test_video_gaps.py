@@ -88,3 +88,22 @@ class VideoGapTests(unittest.TestCase):
                 self.assertEqual("spoken words", entry["articles"][0]["content"])
             else:
                 audio.assert_not_called()
+
+    def test_unplayable_listing_and_alternate_tracks(self):
+        api = Mock()
+        api.return_value.list.side_effect = type("VideoUnplayable", (Exception,), {})()
+        self.assertEqual("video_unplayable", videos.read_captions(self.key, api)["transcript_status"])
+        first = Mock(language_code="en", is_generated=False)
+        second = Mock(language_code="de", is_generated=False)
+        api.return_value.list.side_effect = None
+        api.return_value.list.return_value = [first, second]
+        first.fetch.return_value = [{}]
+        second.fetch.return_value = [{"text": "alternate captions"}]
+        self.assertEqual("alternate captions", videos.read_captions(self.key, api)["transcript_text"])
+        for code, status in ((403, "access_denied"), (429, "rate_limited")):
+            denied = Exception()
+            denied.response = SimpleNamespace(status_code=code)
+            first.fetch.side_effect = denied
+            second.fetch.reset_mock()
+            self.assertEqual(status, videos.read_captions(self.key, api)["transcript_status"])
+            second.fetch.assert_not_called()
