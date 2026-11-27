@@ -1,6 +1,8 @@
 {
   "_comment": "Copy to categories.json and customize. Each category maps to a list of keywords (case-insensitive substring match).",
   "AI Tools & Prompts": [
+    "prompt 实战", "添付画像",
+    "gpt-6", "decision model", "ai视频", "ai 영상", "프롬프트", "提示词", "プロンプト", "图像生成", "生成してください",
     "chatgpt", "gpt-4", "openai", "claude", "anthropic",
     "prompt engineer", " llm ", "midjourney", "stable diffusion",
     "ai agent", "ai tool", "ai workflow", "agentic", "mcp ",
@@ -9,6 +11,7 @@
     "loop engineering", "fable", "machine learning", "ml systems"
   ],
   "Trading/Crypto": [
+    "stock operator", "dev buy", "token launch", "candlestick", "行情", "亏钱", "gmgn",
     "trading", "crypto ", "bitcoin", " btc", " eth ", "ethereum",
     "altcoin", "technical analysis", "futures", "leverage",
     "memecoin", "pump ", "whale ", "bullish", "bearish",
@@ -23,6 +26,8 @@
     "lip sync", "brand guideline", "voice cloning", "creator"
   ],
   "Dev/Automation": [
+    "security research", "hacker's guide", "代码",
+    "cyber security", "cybersecurity", "hacking", "javascript", "oracle cloud", "virtual machine", "image metadata", "hidden metadata", "web design", "design.md", "脚本",
     "api key", " bot ", "webhook", "telegram bot", " script",
     "automat", "deploy", " server", "monitor", "rate limit",
     " python ", "node.js", "fastapi", "docker", "cron job",
@@ -30,14 +35,17 @@
     "decompil", "vibe code", "vs code", "web scraper", "plugin"
   ],
   "Mindset": [
+    "morning routine", "self-awareness", "self-reflection", "personal goals", "successful in life", "want to succeed", "专注",
     "mindset", "limiting belief", "subconscious", "manifestation",
     "discipline", "stoic", "psychology", "self-help",
     "personal growth", "growth mindset", "confidence", "neuroplast",
     "neville goddard", "spaced repetition", "feynman", "isochronic"
   ],
   "Health & Wellness": [
+    "supplement",
+    "creatine", "whey protein", "dietary protein", "protein intake", "nutrition", "vitamin", "omega-3", "omega 3", "electrolyte", "micronutrient", "meal plan", "dietary fiber", "fatty acid", "thiamine", "zinc", "hydration", "cancer",
     "nervous system", "burnout", "magnesium", "lactoferrin",
-    "dopaminergic", "bromantane", "aging", "telomere",
+    "dopaminergic", "bromantane", "healthy aging", "aging process", "telomere",
     "insulin sensitivity", "immune system", "biohacker", "adhd"
   ],
   "Learning & Career": [
@@ -50,5 +58,8 @@
     "revenue", "profit", "business model", "freelanc",
     "money online", "online business", "digital product", "remote worker",
     "pay range", "salary", "per day", "pay you", "buy what you sell"
-  ]
+  ],
+  "Technology & Gear": ["electric vehicle", "cybertruck", "desk setup", "workspace setup", "workspace upgrade", "phone number", "手机号", "one-time password", "receive otp"],
+  "History & Culture": ["ancient history", "archaeolog", "mythology", "sumerian", "occult"],
+  "Read / watch later": []
 }

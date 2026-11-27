@@ -8,10 +8,11 @@ No official API key needed. Your cookies never leave your machine.
 
 USAGE:
   python bookmark_scraper.py                   -- scrape / resume (adds new bookmarks)
+  python bookmark_scraper.py --backfill-bookmark-dates  -- recover save dates on older X pages
   python bookmark_scraper.py --reset           -- wipe progress, start fresh
   python bookmark_scraper.py --rebuild         -- rebuild Markdown + clean JSON from saved data
   python bookmark_scraper.py --fix-unsure      -- re-categorize low-confidence entries via Gemini
-  python bookmark_scraper.py --recategorize-other -- retry only Other entries with local rules
+  python bookmark_scraper.py --recategorize-other -- revisit unclear topics and weak health matches
   python bookmark_scraper.py --rescrape-articles  -- re-fetch articles that returned empty
   python bookmark_scraper.py --rescrape-replies   -- backfill author thread replies
   python bookmark_scraper.py --transcribe-videos  -- transcribe X native videos (GPU or CPU)
@@ -53,7 +54,8 @@ import re
 import socket
 import sys
 import time
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
@@ -235,6 +237,10 @@ FEATURES = {
 # ─────────────────────────────────────────
 _DEFAULT_CATEGORIES = {
     "AI Tools & Prompts": [
+        "gpt-6", "decision model", "ai视频", "ai 영상",
+        "prompt 实战", "添付画像",
+        "프롬프트", "提示词", "プロンプト", "图像生成",
+        "生成してください",
         "chatgpt", "gpt-4", "gpt4", "openai", "claude", "anthropic",
         "prompt engineer", "prompt tip", " llm ", "midjourney",
         "stable diffusion", "copilot", "gemini", "perplexity",
@@ -258,6 +264,8 @@ _DEFAULT_CATEGORIES = {
         "ai-for-beginners",
     ],
     "Trading/Crypto": [
+        "stock operator", "dev buy", "token launch", "candlestick",
+        "行情", "亏钱", "gmgn",
         "trade ", "trading", "crypto ", "bitcoin", " btc", " eth ",
         "ethereum", "altcoin", "chart ", "technical analysis", " ta ",
         " dex ", " cex ", "futures", "leverage", "long ", "short ",
@@ -284,6 +292,10 @@ _DEFAULT_CATEGORIES = {
         "video into a full 3d", "creator",
     ],
     "Dev/Automation": [
+        "cyber security", "cybersecurity", "hacking", "javascript",
+        "oracle cloud", "virtual machine", "image metadata", "hidden metadata",
+        "security research", "hacker's guide", "代码",
+        "web design", "design.md", "脚本",
         "api key", "api call", " bot ", "webhook", "telegram bot",
         "discord bot", " script", "automat", "github.com", "deploy",
         " server", "sniper bot", "token tracker", "monitor",
@@ -306,6 +318,8 @@ _DEFAULT_CATEGORIES = {
         "base chain", "evm ", "layer 2", " l2 ",
     ],
     "Mindset": [
+        "morning routine", "self-awareness", "self-reflection", "personal goals",
+        "successful in life", "want to succeed", "专注",
         "mindset", "limiting belief", "belief system", "subconscious",
         "manifestation", "affirmation", "nlp ", "hypnos", "theta wave",
         "visualiz", "neuroplast", "reprogram", "law of attract",
@@ -319,6 +333,11 @@ _DEFAULT_CATEGORIES = {
         "feynman", "success requires action", "psychic abilities", "isochronic",
     ],
     "Health & Wellness": [
+        "creatine", "whey protein", "dietary protein", "protein intake",
+        "nutrition", "vitamin", "omega-3", "omega 3",
+        "electrolyte", "micronutrient", "meal plan", "dietary fiber",
+        "fatty acid", "thiamine", "zinc", "hydration",
+        "cancer",
         "nervous system", "burnout", "methylation", "magnesium",
         "lactoferrin", "belly fat", "dopaminergic", "amphetamine",
         "methylphenidate", "bupropion", "levodopa", "nicotine",
@@ -344,6 +363,16 @@ _DEFAULT_CATEGORIES = {
         "salary", "per day", "pay you", "make $", "money that",
         "buy what you sell",
     ],
+    "Technology & Gear": [
+        "electric vehicle", "cybertruck", "desk setup", "workspace setup",
+        "workspace upgrade", "receive otp",
+        "phone number", "手机号", "one-time password",
+    ],
+    "History & Culture": [
+        "ancient history", "archaeolog", "mythology", "sumerian",
+        "occult",
+    ],
+    "Read / watch later": [],
 }
 
 
@@ -392,18 +421,28 @@ def categorize(text: str) -> tuple:
     scores = {c: 0 for c in CATEGORIES}
     for cat, kws in CATEGORIES.items():
         for kw in kws:
-            if kw in t:
-                scores[cat] += 1
+            if kw not in t:
+                continue
+            if CATEGORIES is _DEFAULT_CATEGORIES and cat == "Health & Wellness" and kw in {"aging", "zinc", "cancer"}:
+                if not re.search(r"\b" + kw + r"\b", t):
+                    continue
+            scores[cat] += 1
     best = max(scores, key=scores.get)
     return (best, scores[best]) if scores[best] > 0 else ("Other", 0)
 
 
 def categorize_entry(entry: dict) -> tuple:
     """Classify direct post text first, then use enriched content as a fallback."""
-    direct_text = entry.get("summary") or _post_text(entry)
+    post_text = _post_text(entry)
+    direct_text = entry.get("summary") or post_text
     category, score = categorize(direct_text)
-    if score > 0:
+    full_category, full_score = categorize(post_text)
+    if full_category == "Health & Wellness" and full_score >= max(2, score + 1):
+        return full_category, full_score
+    if score:
         return category, score
+    if full_score:
+        return full_category, full_score
 
     parts = [
         _post_text(entry),
@@ -419,17 +458,26 @@ def categorize_entry(entry: dict) -> tuple:
     if score >= 2:
         dbg("enriched category fallback", {"category": category, "score": score, "id": entry.get("id")})
         return category, score
+    if "Read / watch later" in CATEGORIES and (
+        entry.get("is_video") or re.search(r"\b(?:read|watch|save) (?:it |this )?(?:for )?later\b", direct_text, re.I)
+    ):
+        return "Read / watch later", 1
     return "Other", 0
 
 
 def recategorize_other(entries: list) -> int:
-    """Revisit only fallback records and keep all established categories unchanged."""
+    """Revisit uncertain records and weak labels with clear health evidence."""
     changed = 0
     for entry in entries:
-        if entry.get("category") != "Other" and entry.get("score", 0) > 0:
+        previous = entry.get("category", "Other")
+        previous_score = entry.get("score", 0)
+        uncertain = previous in ("Other", "Read / watch later") or previous_score == 0
+        if not uncertain and (previous_score > 1 or previous not in CATEGORIES):
             continue
         category, score = categorize_entry(entry)
-        if category == "Other":
+        if category == "Other" or (category == previous and previous_score > 0):
+            continue
+        if not uncertain and (category != "Health & Wellness" or score < 2):
             continue
         dbg("Other reclassified", {
             "id": entry.get("id"),
@@ -1290,6 +1338,40 @@ def _post_text(item: dict) -> str:
     return _clean_display_text(value)
 
 
+def _bookmark_day(item: dict) -> str:
+    stamp = item.get("bookmarked_at")
+    if not stamp:
+        return ""
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().date().isoformat()
+
+
+def _day_index(buckets: dict) -> list:
+    """Link each local save day to its sections without repeating bookmark content."""
+    days = {}
+    for category, items in buckets.items():
+        items.sort(key=lambda item: item.get("bookmarked_at") or "", reverse=True)
+        for item in items:
+            topics = days.setdefault(_bookmark_day(item), {})
+            topics[category] = topics.get(category, 0) + 1
+
+    if not days:
+        return []
+    table_header = "| Saved on (local time) | Topics |\n|---|---|\n"
+    lines = ["\n## Browse by day\n\n", table_header]
+    for position, (day, topics) in enumerate(sorted(days.items(), reverse=True)):
+        if position == 7:
+            lines.extend(["\n<details>\n<summary>Earlier days</summary>\n\n", table_header])
+        links = []
+        for category, count in topics.items():
+            anchor = f"{_category_anchor(category)}-{day or 'undated'}"
+            links.append(f"[{_safe_heading_text(category)} ({count})](#{anchor})")
+        lines.append(f"| {day or 'Save date unknown'} | {' · '.join(links)} |\n")
+    if len(days) > 7:
+        lines.append("\n</details>\n")
+    lines.append("\n")
+    return lines
+
+
 def _public_bookmark(item: dict) -> dict:
     """Create the stable, human-readable record used by the public JSON export."""
     return {
@@ -1299,6 +1381,7 @@ def _public_bookmark(item: dict) -> dict:
         "url": item.get("url", ""),
         "category": item.get("category", "Other"),
         "category_score": item.get("score", 0),
+        "bookmarked_at": item.get("bookmarked_at"),
         "is_video": bool(item.get("is_video")),
         "post_text": _post_text(item),
         "image_urls": item.get("image_urls", []),
@@ -1402,6 +1485,8 @@ def write_markdown(entries: list):
             lines.append(f"| [{_safe_heading_text(cat)}](#{anchor}) | {len(buckets[cat])} |\n")
     lines.append("\n")
 
+    lines.extend(_day_index(buckets))
+
     video_entries = [e for e in entries if e.get("is_video")]
     if video_entries:
         lines += [
@@ -1435,7 +1520,13 @@ def write_markdown(entries: list):
         lines.append(f"\n---\n\n<a id=\"{anchor}\"></a>\n\n## {_safe_heading_text(cat)} ({len(items)})\n\n")
         lines.append("Select a title to show the full post, thread, transcript, and linked content.\n\n")
 
+        previous_day = None
         for item in items:
+            day = _bookmark_day(item)
+            if day != previous_day:
+                anchor = f"{_category_anchor(cat)}-{day or 'undated'}"
+                lines.append(f'<a id="{anchor}"></a>\n\n### {day or "Save date unknown"}\n\n')
+                previous_day = day
             tags = []
             if item.get("is_video"):
                 tags.append("VIDEO")
@@ -1915,6 +2006,24 @@ def fetch_author_replies(session, tweetdetail_qid: str, tweet_id: str, author_ha
         return []
 
 
+def _bookmark_time(sort_index, tweet_id) -> str | None:
+    """Decode an X bookmark timeline index, checked against the post and fetch time."""
+    try:
+        index = int(sort_index)
+        posted_ms = (int(tweet_id) >> 22) + 1288834974657
+    except (TypeError, ValueError):
+        return None
+    now_ms = int(time.time() * 1000)
+    # X uses 20 low bits today. Older bookmark indices used 18.
+    for shift in (20, 18):
+        saved_ms = index >> shift
+        if max(1519776000000, posted_ms) <= saved_ms <= now_ms:
+            return datetime.fromtimestamp(saved_ms / 1000, timezone.utc).isoformat(
+                timespec="milliseconds"
+            ).replace("+00:00", "Z")
+    return None
+
+
 def parse_page(data: dict) -> tuple:
     tweets = []
     cursor = None
@@ -1942,15 +2051,21 @@ def parse_page(data: dict) -> tuple:
                 result = item.get("tweet_results", {}).get("result", {})
                 t = extract_tweet(result)
                 if t:
+                    t["bookmarked_at"] = _bookmark_time(entry.get("sortIndex"), t["id"])
                     tweets.append(t)
 
+    # A timeline can return sequential ranks sharing a synthetic timestamp.
+    timestamp_counts = Counter(tweet["bookmarked_at"] for tweet in tweets)
+    for tweet in tweets:
+        if timestamp_counts[tweet["bookmarked_at"]] > 1:
+            tweet["bookmarked_at"] = None
     return tweets, cursor
 
 
 # ─────────────────────────────────────────
 #  MAIN SCRAPER LOOP
 # ─────────────────────────────────────────
-def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
+def scrape(session, query_id, user_id, progress, tweetdetail_qid=None, backfill_dates=False) -> list:
     processed_ids = set(progress["processed_ids"])
     entries = list(progress["entries"])
     cursor = None
@@ -1958,7 +2073,9 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
 
     print(f"[scraping] Have: {len(entries)} — scanning from top for new bookmarks\n")
 
-    while len(entries) < MAX_BOOKMARKS:
+    by_id = {entry["id"]: entry for entry in entries}
+    seen_cursors = set()
+    while backfill_dates or len(entries) < MAX_BOOKMARKS:
         variables = {"count": PER_PAGE, "includePromotedContent": False}
         if cursor:
             variables["cursor"] = cursor
@@ -1985,8 +2102,11 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
             print("[info] No more bookmarks.")
             break
 
+        for tweet in tweets:
+            if tweet["id"] in by_id and tweet.get("bookmarked_at"):
+                by_id[tweet["id"]]["bookmarked_at"] = tweet["bookmarked_at"]
         new_on_page = [t for t in tweets if t["id"] not in processed_ids]
-        if not new_on_page:
+        if not new_on_page and not backfill_dates:
             print("[info] All bookmarks on this page already processed — caught up.")
             break
 
@@ -2056,6 +2176,7 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
                 "author_replies": author_replies,
                 "image_urls": all_image_urls,
             }
+            entry["bookmarked_at"] = t.get("bookmarked_at")
             image_attempted, images_saved = download_entry_images(entry)
             if video_transcript:
                 entry["video_transcript"] = video_transcript
@@ -2070,6 +2191,7 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
             entry["score"] = score
 
             entries.append(entry)
+            by_id[t["id"]] = entry
             processed_ids.add(t["id"])
 
             vid = " [VID]" if t["is_video"] else ""
@@ -2087,6 +2209,10 @@ def scrape(session, query_id, user_id, progress, tweetdetail_qid=None) -> list:
                 save_progress(progress)
                 write_markdown(entries)
 
+        if next_cursor and next_cursor in seen_cursors:
+            print("[info] X repeated a bookmark cursor. Stopping the scan.")
+            break
+        seen_cursors.add(next_cursor)
         cursor = next_cursor
         if not cursor:
             print("[info] Reached end of bookmarks.")
@@ -3046,12 +3172,14 @@ Add --debug for verbose output.
         """,
     )
     parser.add_argument("--reset", action="store_true", help="Wipe progress and start fresh")
+    parser.add_argument("--backfill-bookmark-dates", action="store_true",
+                        help="Scan older bookmark pages to recover original save dates")
     parser.add_argument("--rebuild", action="store_true", help="Rebuild organized Markdown and JSON from saved data")
     parser.add_argument("--view", action="store_true", help="Alias for --rebuild --gemini")
     parser.add_argument("--fix-unsure", action="store_true", dest="fix_unsure",
                         help="Re-categorize low-confidence entries with Gemini")
     parser.add_argument("--recategorize-other", action="store_true", dest="recategorize_other",
-                        help="Revisit only Other entries with local keywords and enriched content")
+                        help="Revisit unclear topics and weak health matches using saved content")
     parser.add_argument("--rescrape-articles", action="store_true", dest="rescrape_articles",
                         help="Re-fetch article links that returned empty")
     parser.add_argument("--rescrape-replies", action="store_true", dest="rescrape_replies",
@@ -3231,7 +3359,7 @@ Add --debug for verbose output.
         after = sum(1 for entry in data["entries"] if entry.get("category") == "Other")
         save_progress(data)
         write_markdown(data["entries"])
-        print(f"[recategorize-other] Reclassified {changed}/{before}. Other now has {after} bookmarks.")
+        print(f"[recategorize-other] Updated {changed} bookmarks. Other went from {before} to {after}.")
         return
 
     if args.rescrape_articles:
@@ -3407,7 +3535,10 @@ Add --debug for verbose output.
     print(f"[query] TweetDetail: {tweetdetail_qid or 'NOT FOUND (replies disabled)'}\n")
 
     try:
-        entries = scrape(session, query_id, user_id, progress, tweetdetail_qid=tweetdetail_qid)
+        entries = scrape(
+            session, query_id, user_id, progress, tweetdetail_qid=tweetdetail_qid,
+            backfill_dates=args.backfill_bookmark_dates,
+        )
     except KeyboardInterrupt:
         print("\n[paused] Progress saved.")
         save_progress(progress)

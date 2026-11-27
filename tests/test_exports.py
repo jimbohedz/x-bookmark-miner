@@ -137,7 +137,12 @@ class ExportTests(unittest.TestCase):
                 export = json.loads(scraper.OUTPUT_JSON.read_text(encoding="utf-8"))
 
                 headings = [line for line in markdown.splitlines() if line.startswith("#")]
-                self.assertEqual(4, len(headings))
+                self.assertIn("# X Bookmarks — Knowledge Base", headings)
+                self.assertIn("## Browse by category", headings)
+                self.assertIn("## Video Watch List", headings)
+                self.assertIn("## Legacy/Custom Category (1)", headings)
+                self.assertIn("### Save date unknown", headings)
+                self.assertNotIn("# Scraped heading", headings)
                 self.assertIn("\\# Scraped heading", markdown)
                 self.assertEqual(1, markdown.count("<details>"))
                 self.assertEqual(1, markdown.count("</details>"))

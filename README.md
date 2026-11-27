@@ -121,7 +121,8 @@ Last updated: 2026-07-02 14:31
 Total: 312 bookmarks | 89 with scraped content | 203 with author threads | 24 videos (6 transcribed)
 
 ## AI Tools & Prompts (93)
-### @swyx
+### 2026-07-01
+@swyx
 https://x.com/swyx/status/...
 
 Here are 7 Claude Code tricks that changed how I build:
@@ -143,6 +144,8 @@ Linked article: https://swyx.io/claude-code-tips
 Each bookmark is collapsed under a clear title. Select it to show the full post, thread, transcript, and linked article. Scraped headings are escaped so they cannot damage the page outline.
 
 The JSON export groups bookmarks by category and uses clear field names such as `title`, `post_text`, `author_thread`, and `linked_articles`.
+
+Use the day index at the top of the Markdown export to find the topics you saved on a given day. Each category lists bookmarks by local save day, newest first. The JSON field `bookmarked_at` holds the UTC save time from the X bookmark timeline. If the time is unknown, JSON uses `null` and Markdown lists the post under **Save date unknown**.
 
 ---
 
@@ -247,7 +250,8 @@ python bookmark_scraper.py --unschedule         # Remove the daily schedule
 | `--view` | GEMINI_API_KEY | bookmarks_output.md | Shortcut for --rebuild --gemini |
 | `--gemini` | GEMINI_API_KEY | bookmarks_output.md | AI categorization via Gemini |
 | `--fix-unsure` | GEMINI_API_KEY | bookmarks_output.md | Re-categorize low-confidence only |
-| `--recategorize-other` | existing scrape | updates progress + both exports | Revisit only Other entries using local keywords and enriched content |
+| `--recategorize-other` | existing scrape | updates progress + both exports | Recheck unclear topics and weak health matches using saved content. Videos with no clear topic go to **Read / watch later** when that category is enabled. |
+| `--backfill-bookmark-dates` | X session + existing scrape | updates progress + both exports | Scan older bookmark pages for save dates. Existing posts keep their saved content. |
 | `--rescrape-articles` | existing scrape | updates progress | Re-fetch empty article links |
 | `--rescrape-replies` | existing scrape | updates progress | Backfill author threads |
 | `--transcribe-videos` | faster-whisper, yt-dlp | updates progress | GPU recommended; records no-audio/no-video/too-long statuses |
