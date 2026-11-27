@@ -61,6 +61,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 import requests
+from bookmark_archive import archive_lock, atomic_text, coverage_text, maintain, repair_archive, thread_note
+
+import bookmark_images
+
+import bookmark_videos as video_tools
+from bookmark_threads import XSession, scan_thread, thread_due
 
 # ─────────────────────────────────────────
 #  DEBUG
@@ -157,7 +163,6 @@ ASSETS_DIR       = Path(CONFIG["assets_path"])
 DELAY_S          = float(CONFIG["delay_seconds"])
 MAX_BOOKMARKS    = int(CONFIG["max_bookmarks"])
 PER_PAGE         = 20
-TERMINAL_TRANSCRIBE_PREFIXES = ("no_audio", "no_video", "duration_too_long", "empty_transcript")
 
 
 def _int_config(key: str, default: int, minimum: int = 0) -> int:
@@ -611,7 +616,7 @@ def clean(text: str, maxlen: int = 220) -> str:
 # ─────────────────────────────────────────
 _TCO_RE = re.compile(r'https?://t\.co/[A-Za-z0-9]+')
 _SKIP_HOSTS = {"x.com", "twitter.com", "t.co", "mobile.twitter.com"}
-_X_ARTICLE_RE = re.compile(r'https?://(?:x|twitter)\.com/i/article/')
+_X_ARTICLE_RE = re.compile(r'https?://(?:x|twitter)\.com/i/articles?/')
 _IMAGE_TYPES = {
     "image/jpeg": ("jpg", lambda b: b.startswith(b"\xff\xd8\xff")),
     "image/png": ("png", lambda b: b.startswith(b"\x89PNG\r\n\x1a\n")),
@@ -629,6 +634,7 @@ class _ArticleImageParser(HTMLParser):
         self.base_url = base_url
         self.article_depth = 0
         self.main_depth = 0
+        self.navigation_depth = 0
         self.hero_urls: list[str] = []
         self.article_urls: list[str] = []
         self.main_urls: list[str] = []
@@ -643,18 +649,28 @@ class _ArticleImageParser(HTMLParser):
             self.article_depth += 1
         elif tag == "main":
             self.main_depth += 1
+        if tag in {"nav", "footer", "aside", "form"}:
+            self.navigation_depth += 1
+        if self.navigation_depth or values.get("aria-hidden") == "true":
+            return
         if tag == "meta" and values.get("content"):
             key = (values.get("property") or values.get("name") or "").lower()
             if key in ("og:image", "og:image:secure_url", "twitter:image"):
                 self.hero_urls.append(values["content"] or "")
         if tag in ("img", "source") and (self.article_depth or self.main_depth):
-            source = values.get("src") or values.get("data-src") or values.get("data-original")
-            if not source and values.get("srcset"):
-                source = (values["srcset"] or "").rsplit(",", 1)[-1].strip().split(" ", 1)[0]
+            if tag == "source" and not (values.get("type") or "image/").startswith("image/"):
+                return
+            source = values.get("data-src") or values.get("data-original")
+            srcset = values.get("data-srcset") or values.get("srcset")
+            if not source and srcset:
+                source = srcset.rsplit(",", 1)[-1].strip().split(" ", 1)[0]
+            source = source or values.get("src")
             if source:
                 (self.article_urls if self.article_depth else self.main_urls).append(source)
 
     def handle_endtag(self, tag: str) -> None:
+        if tag in {"nav", "footer", "aside", "form"} and self.navigation_depth:
+            self.navigation_depth -= 1
         if tag == "article" and self.article_depth:
             self.article_depth -= 1
         elif tag == "main" and self.main_depth:
@@ -712,141 +728,51 @@ def _original_x_image_url(url: str) -> str:
     image_format = (query.get("format") or [Path(parsed.path).suffix.lstrip(".")])[0]
     if not image_format:
         return url
-    return parsed._replace(query=urlencode({"format": image_format, "name": "orig"})).geturl()
+    path = parsed.path.removesuffix("." + image_format)
+    return parsed._replace(path=path, query=urlencode({"format": image_format, "name": "orig"})).geturl()
 
 
-def download_image(url: str, target_dir: Path, index: int, referrer: str = "") -> dict | None:
-    """Save unchanged image bytes after type and size checks."""
-    source_url = url
-    url = _original_x_image_url(url)
-    max_bytes = _int_config("image_max_bytes", 25_000_000, minimum=1)
-    timeout = _int_config("image_timeout_seconds", 30, minimum=1)
-    headers = {"User-Agent": "Mozilla/5.0"}
-    if referrer:
-        headers["Referer"] = referrer
+def download_image(url: str, target_dir: Path, index: int, referrer: str = "", *, failure=None) -> dict | None:
     try:
-        for _redirect in range(6):
-            if not _is_public_http_url(url):
-                raise ValueError("URL does not resolve to a public HTTP(S) address")
-            response = requests.get(
-                url,
-                stream=True,
-                timeout=timeout,
-                headers=headers,
-                allow_redirects=False,
-            )
-            if response.is_redirect or response.is_permanent_redirect:
-                location = response.headers.get("Location", "")
-                response.close()
-                if not location:
-                    raise ValueError("redirect has no location")
-                url = urljoin(url, location)
-                continue
-            break
-        else:
-            raise ValueError("too many redirects")
-        with response:
-            response.raise_for_status()
-            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
-            if content_type not in _IMAGE_TYPES:
-                raise ValueError(f"unsupported content type: {content_type or 'missing'}")
-            declared = int(response.headers.get("Content-Length") or 0)
-            if declared > max_bytes:
-                raise ValueError(f"declared size {declared} exceeds {max_bytes}")
-            data = bytearray()
-            for chunk in response.iter_content(64 * 1024):
-                data.extend(chunk)
-                if len(data) > max_bytes:
-                    raise ValueError(f"download exceeds {max_bytes} bytes")
-    except Exception as e:
-        dbg("image download failed", f"{url} :: {e}")
+        return bookmark_images.save_image(
+            url, target_dir, index, referrer, original_url=_original_x_image_url,
+            allow_url=_is_public_http_url, asset_path=_asset_path, formats=_IMAGE_TYPES,
+            timeout=_int_config("image_timeout_seconds", 30, minimum=1), maximum=_int_config("image_max_bytes", 25_000_000, minimum=1),
+        )
+    except bookmark_images.FetchError as exc:
+        if failure is not None:
+            failure.update(status=exc.status, reason=exc.reason)
+        dbg("image unavailable", exc.reason)
         return None
-
-    extension, matches_magic = _IMAGE_TYPES[content_type]
-    if not matches_magic(data):
-        dbg("image skipped: signature mismatch", url)
-        return None
-    digest = hashlib.sha256(data).hexdigest()
-    target_dir.mkdir(parents=True, exist_ok=True)
-    path = target_dir / f"{index:02d}_{digest[:12]}.{extension}"
-    if not path.exists():
-        temporary = path.with_suffix(path.suffix + ".part")
-        try:
-            temporary.write_bytes(data)
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-    dbg("image saved", {"url": url, "path": str(path), "bytes": len(data), "sha256": digest})
-    return {
-        "url": source_url,
-        **({"download_url": url} if url != source_url else {}),
-        "local_path": _asset_path(path),
-        "sha256": digest,
-        "bytes": len(data),
-        "content_type": content_type,
-    }
 
 
 def _entry_image_sources(entry: dict) -> list[dict]:
-    reply_sources = {
-        url: index
-        for index, reply in enumerate(entry.get("author_replies", []), 1)
-        for url in reply.get("image_urls", [])
-    }
-    sources = []
-    for url in entry.get("image_urls", []):
-        reply_index = reply_sources.get(url)
-        sources.append({
-            "url": url,
-            "source": "author_thread" if reply_index else "tweet",
-            "reply_index": reply_index,
-            "referrer": entry.get("url", ""),
-        })
-    for article_index, article in enumerate(entry.get("articles", []), 1):
-        for url in article.get("image_urls", []):
-            sources.append({
-                "url": url,
-                "source": "article",
-                "article_index": article_index,
-                "article_url": article.get("url", ""),
-                "referrer": article.get("url", ""),
-            })
-    unique = []
-    seen = set()
-    for source in sources:
-        if source["url"] not in seen:
-            seen.add(source["url"])
-            unique.append(source)
-    return unique
+    return bookmark_images.source_list(entry)
 
 
-def download_entry_images(entry: dict) -> tuple[int, int]:
-    existing = {asset.get("url"): asset for asset in entry.get("image_assets", [])}
-    assets = []
-    attempted = saved = 0
+def download_entry_images(entry: dict, *, verify=False) -> tuple[int, int]:
     bookmark_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(entry.get("id", "unknown")))
-    for index, source in enumerate(_entry_image_sources(entry), 1):
-        old = existing.get(source["url"])
-        if old and (BASE_DIR / old.get("local_path", "")).is_file():
-            assets.append(old)
-            continue
-        attempted += 1
-        asset = download_image(source["url"], ASSETS_DIR / bookmark_id, index, source.get("referrer", ""))
-        if asset:
-            asset.update({key: value for key, value in source.items() if key not in ("url", "referrer") and value})
-            assets.append(asset)
-            saved += 1
-    entry["image_assets"] = assets
-    return attempted, saved
+    return bookmark_images.repair_files(entry, base=BASE_DIR, target=ASSETS_DIR / bookmark_id,
+                                        download=download_image, verify=verify)
 
 
 def _expand_url(url: str) -> str:
-    try:
-        r = requests.head(url, allow_redirects=True, timeout=8,
-                          headers={"User-Agent": "Mozilla/5.0"})
-        return r.url
-    except Exception:
-        return url
+    for _ in range(4):
+        if urlparse(url).hostname != "t.co" or not _is_public_http_url(url):
+            break
+        try:
+            with requests.get(url, stream=True, allow_redirects=False, timeout=8,
+                              headers={"User-Agent": "Mozilla/5.0"}) as response:
+                location = response.headers.get("Location") if response.is_redirect else None
+                if not location:
+                    break
+                expanded = urljoin(url, location)
+                if not _is_public_http_url(expanded):
+                    break
+                url = expanded
+        except (ValueError, requests.RequestException):
+            break
+    return url
 
 
 def _html_to_text(raw: str) -> str:
@@ -857,28 +783,6 @@ def _html_to_text(raw: str) -> str:
     raw = re.sub(r'[ \t]{2,}', ' ', raw)
     raw = re.sub(r'\n{3,}', '\n\n', raw)
     return raw.strip()
-
-
-_YT_RE = re.compile(
-    r'(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})'
-)
-
-
-def fetch_youtube_transcript(url: str) -> str:
-    m = _YT_RE.search(url)
-    if not m:
-        return ""
-    vid_id = m.group(1)
-    try:
-        from youtube_transcript_api import YouTubeTranscriptApi
-        entries = YouTubeTranscriptApi.get_transcript(vid_id)
-        return " ".join(e["text"] for e in entries).strip()
-    except ImportError:
-        dbg("youtube_transcript_api not installed — pip install youtube-transcript-api")
-        return ""
-    except Exception as e:
-        dbg("YouTube transcript failed", str(e))
-        return ""
 
 
 def fetch_x_article_playwright(url: str) -> tuple[str, list[str]]:
@@ -926,52 +830,27 @@ def fetch_x_article_playwright(url: str) -> tuple[str, list[str]]:
             )
             context.add_cookies(cookies)
             page = context.new_page()
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
-
-            for sel in ["[data-testid='article-content']", "[data-testid='tweetText']",
-                        "article", "[role='article']", "main"]:
-                try:
-                    page.wait_for_selector(sel, timeout=8000)
-                    break
-                except Exception:
-                    continue
-
-            content = ""
-            for sel in ["[data-testid='article-content']", "article", "[role='article']", "main"]:
-                try:
-                    el = page.query_selector(sel)
-                    if el:
-                        text = el.inner_text()
-                        if len(text) > 200:
-                            content = text
-                            break
-                except Exception:
-                    continue
-
-            if not content or len(content) < 200:
-                try:
-                    content = page.inner_text("body")
-                except Exception:
-                    pass
-
-            try:
-                image_urls = page.locator(
-                    "meta[property='og:image'], meta[name='twitter:image'], "
-                    "[data-testid='article-content'] img, article img"
-                ).evaluate_all(
-                    "els => els.map(el => el.content || el.currentSrc || el.src).filter(Boolean)"
-                )
-                image_urls = _normalize_image_urls(image_urls, page.url)
-            except Exception as e:
-                dbg("playwright image extraction failed", str(e))
-                image_urls = []
-            browser.close()
-
-            if content:
-                lines = [l.strip() for l in content.splitlines() if l.strip()]
-                content = "\n".join(l for l in lines if len(l) > 15)
-
-            return content.strip(), image_urls
+            response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            final = urlparse(page.url)
+            if (not response or response.status >= 400 or final.hostname not in {"x.com", "twitter.com", "www.x.com"}
+                    or final.path.startswith(("/login", "/i/flow"))):
+                return "", []
+            selectors = ["[data-testid='article-content']", "[data-testid='twitterArticleReadView']",
+                         "[data-testid='longformRichTextComponent']", "main article", "main [role='article']"]
+            page.wait_for_selector(", ".join(selectors), timeout=12000)
+            for selector in selectors:
+                article = page.locator(selector).first
+                if article.count():
+                    content = article.inner_text().strip()
+                    images = article.locator("img").evaluate_all(
+                        "els => els.map(el => el.dataset.src || el.currentSrc || el.src).filter(Boolean)"
+                    )
+                    if content or images:
+                        cover = page.locator("meta[property='og:image'],meta[name='twitter:image']").evaluate_all(
+                            "els => els.map(el => el.content).filter(Boolean)"
+                        )
+                        return content, _normalize_image_urls(cover + images, page.url)
+            return "", []
     except Exception as e:
         dbg("playwright exception", str(e))
         return "", []
@@ -1004,7 +883,8 @@ def transcribe_x_video(tweet_url: str, whisper_model=None) -> tuple:
     import subprocess
     import tempfile
 
-    tmp_dir = tempfile.gettempdir()
+    temp_workspace = tempfile.TemporaryDirectory(prefix="bookmark-video-")
+    tmp_dir = temp_workspace.name
     url_hash = str(abs(hash(tweet_url)))[:12]
     audio_path = os.path.join(tmp_dir, f"bm_audio_{url_hash}")
     socket_timeout = _int_config("transcribe_socket_timeout", 30, minimum=5)
@@ -1022,7 +902,7 @@ def transcribe_x_video(tweet_url: str, whisper_model=None) -> tuple:
             ffmpeg_path = "ffmpeg"
 
         cookies_txt = None
-        if COOKIES_JSON.exists():
+        if not video_tools.youtube_id(tweet_url) and COOKIES_JSON.exists():
             try:
                 with open(COOKIES_JSON, "r", encoding="utf-8") as f:
                     cj = json.load(f)
@@ -1068,14 +948,17 @@ def transcribe_x_video(tweet_url: str, whisper_model=None) -> tuple:
                             if isinstance(meta_entry, dict) and meta_entry.get("duration") is not None:
                                 duration = meta_entry.get("duration")
                                 break
+                    if duration is None:
+                        return "", whisper_model, "duration_unknown"
                     if duration is not None and float(duration) > max_seconds:
                         status = f"duration_too_long:{int(float(duration))}s"
                         dbg("yt-dlp metadata status", status)
                         return "", whisper_model, status
                 except (TypeError, ValueError, json.JSONDecodeError) as e:
                     dbg("yt-dlp metadata parse failed", str(e))
-            elif meta_result.returncode != 0:
-                dbg("yt-dlp metadata stderr", meta_result.stderr[:500])
+                    return "", whisper_model, "duration_unknown"
+            else:
+                return "", whisper_model, "metadata_unavailable"
 
         cmd = [
             sys.executable, "-m", "yt_dlp",
@@ -1083,7 +966,7 @@ def transcribe_x_video(tweet_url: str, whisper_model=None) -> tuple:
             "--socket-timeout", str(socket_timeout),
             "--retries", str(retries),
             "--fragment-retries", str(fragment_retries),
-            "-f", "hls-audio-128000-Audio/hls-audio-64000-Audio/bestaudio/best",
+            "-f", "bestaudio[acodec!=none]/best[acodec!=none]/best",
             "-o", audio_path + ".%(ext)s",
             tweet_url,
         ]
@@ -1141,16 +1024,12 @@ def transcribe_x_video(tweet_url: str, whisper_model=None) -> tuple:
                         )
                         if _fmt_result.returncode == 0 and _fmt_result.stdout.strip():
                             _fmt_meta = json.loads(_fmt_result.stdout)
-                            _has_audio_stream = any(
-                                f.get("vcodec") == "none"
-                                for f in _fmt_meta.get("formats", [])
-                            )
-                            if _has_audio_stream:
-                                dbg("ffmpeg no-audio but audio-only formats exist — format selection failed")
-                                return "", whisper_model, "audio_extract_failed"
+                            formats = _fmt_meta.get("formats") or []
+                            if formats and all(f.get("acodec") == "none" for f in formats):
+                                return "", whisper_model, "confirmed_no_audio"
                     except Exception as _fmt_e:
                         dbg("format availability check failed", str(_fmt_e))
-                    return "", whisper_model, "no_audio"
+                    return "", whisper_model, "audio_unconfirmed"
                 return "", whisper_model, "ffmpeg_failed"
             try:
                 os.remove(raw_path)
@@ -1174,8 +1053,6 @@ def transcribe_x_video(tweet_url: str, whisper_model=None) -> tuple:
         transcript = " ".join(seg.text.strip() for seg in segments).strip()
         if not transcript:
             return "", whisper_model, "empty_transcript"
-        if len(transcript) > 50000:
-            transcript = transcript[:50000] + "\n\n... [truncated at 50K chars]"
 
         return transcript, whisper_model, "ok"
 
@@ -1183,48 +1060,49 @@ def transcribe_x_video(tweet_url: str, whisper_model=None) -> tuple:
         dbg("transcribe_x_video error", str(e))
         return "", whisper_model, f"exception:{type(e).__name__}"
     finally:
-        for f in os.listdir(tmp_dir):
-            if f.startswith(f"bm_audio_{url_hash}"):
-                try:
-                    os.remove(os.path.join(tmp_dir, f))
-                except OSError:
-                    pass
+        temp_workspace.cleanup()
 
 
-def fetch_article(url: str) -> tuple:
+def fetch_article(url: str, *, failure=None) -> tuple:
     """Return (real_url, content_text, article_image_urls)."""
     real_url = _expand_url(url)
-    host = urlparse(real_url).netloc.lstrip("www.")
+    host = (urlparse(real_url).hostname or "").removeprefix("www.")
 
-    if "youtube.com" in host or "youtu.be" in host:
-        transcript = fetch_youtube_transcript(real_url)
-        if transcript:
-            return real_url, transcript, []
+    if video_tools.youtube_id(real_url):
+        # The video pass fetches caption tracks and records their source.
+        return real_url, "", []
 
-    if _X_ARTICLE_RE.search(real_url):
+    if host in {"x.com", "twitter.com"} and _X_ARTICLE_RE.match(real_url):
         content, image_urls = fetch_x_article_playwright(real_url)
         return real_url, content, image_urls
 
-    if any(skip in host for skip in _SKIP_HOSTS):
+    if host in _SKIP_HOSTS:
         return real_url, "", []
 
     try:
+        with bookmark_images.public_response(real_url, allow_url=_is_public_http_url, timeout=12,
+                                             headers={"User-Agent": "Mozilla/5.0"}) as response:
+            real_url = response.url
+            mime = response.headers.get("Content-Type", "").lower().split(";", 1)[0]
+            if mime and mime not in {"text/html", "application/xhtml+xml", "text/plain"}:
+                raise bookmark_images.FetchError("unsupported", "non_html_page")
+            raw = bookmark_images.limited_bytes(response, 8_000_000)
+            encoding = response.encoding if "charset=" in response.headers.get("Content-Type", "").lower() else "utf-8"
+            markup = raw.decode(encoding or "utf-8", errors="replace")
+        images = extract_article_image_urls(markup, real_url)
         try:
             import trafilatura
-            downloaded = trafilatura.fetch_url(real_url)
-            text = trafilatura.extract(downloaded, include_comments=False, include_tables=False)
-            if text:
-                return real_url, text.strip(), extract_article_image_urls(downloaded or "", real_url)
-        except ImportError:
-            pass
-        r = requests.get(real_url, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
-        if r.status_code == 200:
-            text = _html_to_text(r.text)
-            if len(text) > 10000:
-                text = text[:10000] + "\n\n... [truncated — pip install trafilatura for full extraction]"
-            return real_url, text, extract_article_image_urls(r.text, r.url)
-    except Exception as e:
-        dbg("fetch_article exception", str(e))
+            text = trafilatura.extract(markup, include_comments=False, include_tables=False)
+        except (ImportError, ValueError):
+            text = ""
+        return real_url, text.strip() if text else _html_to_text(markup)[:10000], images
+    except bookmark_images.FetchError as exc:
+        if failure is not None:
+            failure.update(status=exc.status, reason=exc.reason)
+    except Exception as exc:
+        if failure is not None:
+            failure.update(status="retry", reason=type(exc).__name__)
+        dbg("fetch_article exception", type(exc).__name__)
     return real_url, "", []
 
 
@@ -1248,7 +1126,7 @@ def load_progress() -> dict:
 
 
 def save_progress(data: dict):
-    with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+    with atomic_text(PROGRESS_FILE) as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
@@ -1381,19 +1259,25 @@ def _public_bookmark(item: dict) -> dict:
         "url": item.get("url", ""),
         "category": item.get("category", "Other"),
         "category_score": item.get("score", 0),
+        "thread_scan": {k: v for k, v in item.get("thread_scan", {"status": "unchecked"}).items()
+                        if k in {"status", "reason", "checked_at", "retry_after"}},
         "bookmarked_at": item.get("bookmarked_at"),
         "is_video": bool(item.get("is_video")),
         "post_text": _post_text(item),
         "image_urls": item.get("image_urls", []),
         "image_assets": item.get("image_assets", []),
+        "image_issues": item.get("image_issues", {}),
+        "previously_saved_author_replies": item.get("thread_previously_saved", []),
         "author_thread": [
             {**reply, "text": _clean_display_text(reply.get("text", ""))}
             for reply in item.get("author_replies", [])
         ],
         "video_transcript": _clean_display_text(item.get("video_transcript", "")),
+        "video_transcript_status": video_tools.native_status(item) if item.get("is_video") else "",
+        "video_media_type": item.get("video_media_type", ""),
         "image_analysis": _clean_display_text(item.get("image_analysis", "")),
         "linked_articles": [
-            {**article, "content": _clean_display_text(article.get("content", ""))}
+            video_tools.public_article(article)
             for article in item.get("articles", [])
         ],
     }
@@ -1428,7 +1312,7 @@ def write_json_export(entries: list, buckets: dict | None = None):
         "categories": categories,
     }
     OUTPUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
+    with atomic_text(OUTPUT_JSON) as f:
         json.dump(export, f, indent=2, ensure_ascii=False)
         f.write("\n")
     dbg("JSON export", {"path": str(OUTPUT_JSON), "categories": len(categories), "bookmarks": len(entries)})
@@ -1449,10 +1333,10 @@ def write_markdown(entries: list):
     n_threads = sum(1 for e in entries if e.get("author_replies"))
     n_yt = sum(
         1 for e in entries
-        if any(a.get("content") and ("youtube.com" in a.get("url", "") or "youtu.be" in a.get("url", ""))
+        if any(video_tools.caption_text(a)
                for a in e.get("articles", []))
     )
-    n_video_t = sum(1 for e in entries if e.get("video_transcript"))
+    n_video_t = sum(1 for e in entries if video_tools.native_status(e) == "ok")
 
     video_note = f"{n_videos} videos"
     t_parts = []
@@ -1475,6 +1359,8 @@ def write_markdown(entries: list):
     ]
 
     lines += [
+        "**Thread and media checks**\n\n",
+        coverage_text(entries) + "\n\n",
         "## Browse by category\n\n",
         "| Category | Bookmarks |\n",
         "|---|---:|\n",
@@ -1491,17 +1377,12 @@ def write_markdown(entries: list):
     if video_entries:
         lines += [
             "## Video Watch List\n\n",
-            "_YouTube transcripts auto-extracted. X native videos: run `--transcribe-videos`._\n\n",
+            "_X video status appears below. Linked YouTube transcripts appear under each bookmark._\n\n",
             "| # | Author | Category | Title | Transcript? |\n",
             "|---|---|---|---|---|\n",
         ]
         for i, e in enumerate(video_entries, 1):
-            has_yt_t = any(
-                a.get("content") and ("youtube.com" in a.get("url", "") or "youtu.be" in a.get("url", ""))
-                for a in e.get("articles", [])
-            )
-            has_v_t = bool(e.get("video_transcript"))
-            t_col = "YouTube" if has_yt_t else ("transcribed" if has_v_t else "missing")
+            t_col = video_tools.native_status(e)
             author = _safe_table_text(str(e.get("author", "unknown")))
             category = _safe_table_text(str(e.get("category", "Other")))
             title = _safe_table_text(_tweet_title(e))
@@ -1541,7 +1422,7 @@ def write_markdown(entries: list):
 
             if item.get("is_video"):
                 has_yt_t = any(
-                    a.get("content") and ("youtube.com" in a.get("url", "") or "youtu.be" in a.get("url", ""))
+                    video_tools.caption_text(a)
                     for a in item.get("articles", [])
                 )
                 if has_yt_t:
@@ -1551,6 +1432,8 @@ def write_markdown(entries: list):
                 else:
                     lines.append("_[X native video — no transcript yet; run --transcribe-videos]_\n\n")
 
+            if item.get("is_video") and video_tools.native_status(item) != "ok":
+                lines.append(f"**X video status** {video_tools.native_status(item)}\n\n")
             full = _post_text(item)
             if full:
                 lines.append("**Post**\n\n")
@@ -1567,15 +1450,25 @@ def write_markdown(entries: list):
                     relative_path = os.path.relpath(local_path, OUTPUT_MD.parent).replace("\\", "/")
                     label = f"{source.title()} image {image_index}"
                     lines.append(f"[{label} source]({asset.get('url', '')})  \n")
-                    lines.append(f"![{label}](<{relative_path}>)\n\n")
+                    if asset.get("content_type") == "image/svg+xml":
+                        lines.append(f"[{label} SVG source](<{relative_path}>)\n\n")
+                    else:
+                        lines.append(f"![{label}](<{relative_path}>)\n\n")
 
+            lines.append(thread_note(item))
             author_replies = item.get("author_replies", [])
             if author_replies:
                 lines.append("**Author's thread:**\n\n")
                 for idx, reply in enumerate(author_replies, 1):
                     reply_text = reply.get("text", "").strip()
                     if reply_text:
-                        lines.append(f"{idx}. {_safe_markdown_body(reply_text)}\n\n")
+                        identifier = str(reply.get("id", ""))
+                        link = f" [Open reply](https://x.com/i/status/{identifier})" if identifier.isdigit() else ""
+                        lines.append(f"{idx}. {_safe_markdown_body(reply_text)}{link}\n\n")
+                    if reply.get("is_video"):
+                        status = video_tools.native_status(reply)
+                        text = _safe_markdown_body(reply.get("video_transcript", ""))
+                        lines.append(f"**Reply video ({status})** {reply.get('url', '')}\n\n{text}\n\n")
 
             video_transcript = (item.get("video_transcript") or "").strip()
             if video_transcript:
@@ -1588,11 +1481,15 @@ def write_markdown(entries: list):
                 lines.append(f"{_safe_markdown_body(image_analysis)}\n\n")
 
             for art in item.get("articles", []):
+                art = video_tools.public_article(art)
+                if video_tools.youtube_id(art.get("url", "")) and not art.get("content"):
+                    lines.append(f"**YouTube captions** { art['url'] } — { art['transcript_status'] }\n\n")
+                    continue
                 content = (art.get("content") or "").strip()
                 if not content:
                     continue
                 art_url = art.get("url", "")
-                is_yt = "youtube.com" in art_url or "youtu.be" in art_url
+                is_yt = bool(video_tools.youtube_id(art_url))
                 label = "**YouTube transcript:**" if is_yt else "**Linked article:**"
                 lines.append(f"{label} {art_url}\n\n")
                 lines.append(f"{_safe_markdown_body(content)}\n\n")
@@ -1601,7 +1498,7 @@ def write_markdown(entries: list):
 
     lines = [_clean_display_text(line) for line in lines]
     OUTPUT_MD.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUTPUT_MD, "w", encoding="utf-8") as f:
+    with atomic_text(OUTPUT_MD) as f:
         f.writelines(lines)
     dbg("Markdown export", {"path": str(OUTPUT_MD), "lines": len(lines), "bookmarks": len(entries)})
     print(f"  [saved] {OUTPUT_MD.name}")
@@ -1618,7 +1515,7 @@ def _session_from_cookie_file() -> requests.Session | None:
     try:
         with open(COOKIES_JSON, encoding="utf-8") as f:
             raw = json.load(f)
-        session = requests.Session()
+        session = XSession()
         for c in raw:
             name = c.get("name", "")
             value = c.get("value", "")
@@ -1639,7 +1536,7 @@ def _session_from_browser() -> requests.Session | None:
     try:
         print("[cookies] Reading X session from Chrome profile...")
         cj = browser_cookie3.chrome(domain_name=".x.com")
-        session = requests.Session()
+        session = XSession()
         for cookie in cj:
             session.cookies.set(cookie.name, cookie.value, domain=cookie.domain)
         try:
@@ -1681,7 +1578,7 @@ def build_session() -> requests.Session:
         print("[ERROR] No 'ct0' cookie found. Your cookies may be stale — re-export from Chrome.")
         sys.exit(1)
 
-    print(f"[cookies] ct0 found ({ct0[:8]}...)  Session OK.\n")
+    print("[cookies] X session cookie loaded.\n")
     session.headers.update({
         "Authorization": f"Bearer {BEARER}",
         "x-csrf-token": ct0,
@@ -1770,7 +1667,7 @@ def _find_graphql_query_id(
         print(f"[{label}] Searching {min(len(js_urls), 25)} JS files...")
         for url in js_urls[:25]:
             try:
-                rj = session.get(url, timeout=20, stream=True)
+                rj = requests.get(url, timeout=20, stream=True)
                 if rj.status_code != 200:
                     continue
                 chunk = rj.raw.read(800_000).decode("utf-8", errors="ignore")
@@ -1899,8 +1796,10 @@ def extract_tweet(result: dict) -> dict | None:
 
         media = legacy.get("extended_entities", legacy.get("entities", {})).get("media", [])
         is_video = any(m.get("type") in ("video", "animated_gif") for m in media)
-        image_urls = [m.get("media_url_https") for m in media
-                      if m.get("type") == "photo" and m.get("media_url_https")]
+        image_urls = bookmark_images.attached_photo_urls(result)
+        link_map = {link["url"]: link["expanded_url"] for link in legacy.get("entities", {}).get("urls", [])
+                    if link.get("url") and link.get("expanded_url")}
+        links = [*link_map.values(), *(url for url in _TCO_RE.findall(text) if url not in link_map)]
 
         return {
             "id": rest_id,
@@ -1908,102 +1807,25 @@ def extract_tweet(result: dict) -> dict | None:
             "author": author,
             "text": text,
             "is_video": is_video,
+            "video_media_type": ("video" if any(m.get("type") == "video" for m in media)
+                                 else "animated_gif" if is_video else ""),
             "image_urls": image_urls,
+            "expanded_urls": list(dict.fromkeys(links)),
         }
     except Exception as e:
         dbg("extract_tweet exception", str(e))
         return None
 
 
+def repair_thread(session, tweetdetail_qid, entry, max_pages=4):
+    return scan_thread(session, tweetdetail_qid, entry, FEATURES, extract_tweet, max_pages)
+
+
 def fetch_author_replies(session, tweetdetail_qid: str, tweet_id: str, author_handle: str) -> list:
-    if not tweetdetail_qid:
-        return []
-    try:
-        variables = {
-            "focalTweetId": tweet_id,
-            "with_rux_injections": False,
-            "includePromotedContent": False,
-            "withCommunity": True,
-            "withQuickPromoteEligibilityTweetFields": False,
-            "withBirdwatchNotes": False,
-            "withVoice": True,
-            "withV2Timeline": True,
-        }
-        r = session.get(
-            f"https://x.com/i/api/graphql/{tweetdetail_qid}/TweetDetail",
-            params={"variables": json.dumps(variables), "features": json.dumps(FEATURES)},
-            timeout=15,
-        )
-        if r.status_code != 200:
-            return []
-
-        data = r.json()
-        instructions = (
-            data.get("data", {})
-                .get("threaded_conversation_with_injections_v2", {})
-                .get("instructions", [])
-        )
-
-        replies = []
-        author_lower = author_handle.lower()
-
-        for instr in instructions:
-            if instr.get("type") != "TimelineAddEntries":
-                continue
-            for entry in instr.get("entries", []):
-                content = entry.get("content", {})
-                items_to_check = []
-                if content.get("entryType") == "TimelineTimelineItem":
-                    items_to_check.append(content.get("itemContent", {}))
-                elif content.get("entryType") == "TimelineTimelineModule":
-                    for module_item in content.get("items", []):
-                        items_to_check.append(module_item.get("item", {}).get("itemContent", {}))
-
-                for item in items_to_check:
-                    if item.get("itemType") != "TimelineTweet":
-                        continue
-                    result = item.get("tweet_results", {}).get("result", {})
-                    if result.get("__typename") == "TweetWithVisibilityResults":
-                        result = result.get("tweet", result)
-
-                    rest_id = result.get("rest_id", "")
-                    if rest_id == tweet_id or not rest_id:
-                        continue
-
-                    user_legacy = (result.get("core", {}).get("user_results", {})
-                                   .get("result", {}).get("legacy", {}))
-                    if user_legacy.get("screen_name", "").lower() != author_lower:
-                        continue
-
-                    legacy = result.get("legacy", {})
-                    text = ""
-                    note = result.get("note_tweet", {})
-                    if note:
-                        text = (note.get("note_tweet_results", {}).get("result", {}).get("text", ""))
-                    if not text:
-                        text = legacy.get("full_text", legacy.get("text", ""))
-
-                    reply_media = legacy.get("extended_entities", legacy.get("entities", {})).get("media", [])
-                    reply_imgs = [m.get("media_url_https") for m in reply_media
-                                  if m.get("type") == "photo" and m.get("media_url_https")]
-
-                    if text.strip() or reply_imgs:
-                        entry_data = {"id": rest_id, "text": text.strip()}
-                        if reply_imgs:
-                            entry_data["image_urls"] = reply_imgs
-                        replies.append(entry_data)
-                        if len(replies) >= 5:
-                            break
-
-                if len(replies) >= 5:
-                    break
-            if len(replies) >= 5:
-                break
-
-        return replies
-    except Exception as e:
-        dbg("fetch_author_replies exception", str(e))
-        return []
+    """Return currently visible author replies; normal scrape and repair also keep scan state."""
+    entry = {"id": tweet_id, "author": author_handle}
+    repair_thread(session, tweetdetail_qid, entry)
+    return entry.get("author_replies", [])
 
 
 def _bookmark_time(sort_index, tweet_id) -> str | None:
@@ -2066,164 +1888,161 @@ def parse_page(data: dict) -> tuple:
 #  MAIN SCRAPER LOOP
 # ─────────────────────────────────────────
 def scrape(session, query_id, user_id, progress, tweetdetail_qid=None, backfill_dates=False) -> list:
-    processed_ids = set(progress["processed_ids"])
-    entries = list(progress["entries"])
+    entries = progress["entries"]
+    by_id = {str(entry["id"]): entry for entry in entries}
+    # Only a stored record proves we have its bookmark content.
+    processed_ids = set(by_id)
+    previous = progress.get("bookmark_scan", {})
+    partial = previous.get("status") == "partial"
+    added_ids = set(previous.get("added_ids", [])) if partial else set()
+    resume_cursor = previous.get("cursor") if partial else None
+    head_ids = set(previous.get("head_ids", [])) if partial else set()
+    remaining_head = set(head_ids)
+    full_scan = backfill_dates or (partial and previous.get("full_scan", False))
+    if not previous and progress.get("cursor"):
+        full_scan = True  # A legacy checkpoint does not distinguish completion from interruption.
     cursor = None
-    _whisper_model = None
-
-    print(f"[scraping] Have: {len(entries)} — scanning from top for new bookmarks\n")
-
-    by_id = {entry["id"]: entry for entry in entries}
     seen_cursors = set()
-    while backfill_dates or len(entries) < MAX_BOOKMARKS:
+    models = {}
+    first_issue = ""
+    first_issue_cursor = None
+    limited = False
+
+    def checkpoint(status, reason, next_page=None, *, restart=False):
+        if first_issue and status in {"complete", "partial"} and not restart:
+            status, reason, next_page = "partial", first_issue, first_issue_cursor
+        state = {"status": status, "reason": reason}
+        if status == "partial":
+            state.update(cursor=next_page, added_ids=sorted(added_ids), head_ids=sorted(head_ids),
+                         full_scan=bool(full_scan or restart))
+        progress["bookmark_scan"] = state
+        progress["cursor"] = next_page
+        progress["processed_ids"] = list(by_id)
+        save_progress(progress)
+
+    print(f"[scraping] Have: {len(entries)} - scanning from top for new bookmarks")
+    while full_scan or len(entries) < MAX_BOOKMARKS:
         variables = {"count": PER_PAGE, "includePromotedContent": False}
         if cursor:
             variables["cursor"] = cursor
-
-        r = session.get(
-            f"https://x.com/i/api/graphql/{query_id}/Bookmarks",
-            params={"variables": json.dumps(variables), "features": json.dumps(FEATURES)},
-            timeout=30,
-        )
-
-        if r.status_code == 429:
-            print("[rate limit] Waiting 60s...")
-            time.sleep(60)
-            continue
-
-        if r.status_code != 200:
-            print(f"[ERROR] API returned {r.status_code}: {r.text[:300]}")
-            break
-
-        data = r.json()
-        tweets, next_cursor = parse_page(data)
-
-        if not tweets:
-            print("[info] No more bookmarks.")
-            break
-
-        for tweet in tweets:
-            if tweet["id"] in by_id and tweet.get("bookmarked_at"):
-                by_id[tweet["id"]]["bookmarked_at"] = tweet["bookmarked_at"]
-        new_on_page = [t for t in tweets if t["id"] not in processed_ids]
-        if not new_on_page and not backfill_dates:
-            print("[info] All bookmarks on this page already processed — caught up.")
-            break
-
-        for t in tweets:
-            if len(entries) >= MAX_BOOKMARKS:
+        try:
+            response = session.get(
+                f"https://x.com/i/api/graphql/{query_id}/Bookmarks",
+                params={"variables": json.dumps(variables), "features": json.dumps(FEATURES)},
+                timeout=30,
+            )
+            if response.status_code != 200:
+                reason = f"http_{response.status_code}"
+                stale_cursor = bool(cursor and response.status_code in (400, 404))
+                checkpoint("partial", reason, None if stale_cursor else (resume_cursor or cursor),
+                           restart=stale_cursor)
                 break
-            if t["id"] in processed_ids:
+            data = response.json()
+        except (requests.RequestException, OSError, ValueError) as exc:
+            checkpoint("partial", type(exc).__name__, resume_cursor or cursor)
+            break
+
+        timeline_data = data.get("data") if isinstance(data, dict) else None
+        timeline = (timeline_data or {}).get("bookmark_timeline_v2") if isinstance(timeline_data, dict) else None
+        timeline = timeline.get("timeline") if isinstance(timeline, dict) else None
+        instructions = timeline.get("instructions") if isinstance(timeline, dict) else None
+        if not isinstance(instructions, list):
+            checkpoint("partial", "timeline_missing", resume_cursor or cursor)
+            break
+        try:
+            tweets, next_cursor = parse_page(data)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            checkpoint("partial", "invalid_timeline", resume_cursor or cursor)
+            break
+
+        page_ids = {str(t["id"]) for t in tweets}
+        if cursor is None and not partial:
+            head_ids = set(page_ids)
+        remaining_head.difference_update(page_ids)
+        seen_on_prior_scan = bool(page_ids) and page_ids <= processed_ids and not (page_ids & added_ids)
+        page_issue = "graphql_errors" if data.get("errors") else ""
+        if instructions and not any(i.get("type") in {"TimelineAddEntries", "TimelineTerminateTimeline"}
+                                    for i in instructions if isinstance(i, dict)):
+            page_issue = page_issue or "unsupported_timeline"
+
+        if page_issue and not first_issue:
+            first_issue, first_issue_cursor = page_issue, cursor
+
+        new_rows = []
+        for tweet in tweets:
+            identifier = str(tweet["id"])
+            if identifier in by_id:
+                if tweet.get("bookmarked_at"):
+                    by_id[identifier]["bookmarked_at"] = tweet["bookmarked_at"]
                 continue
+            if len(entries) >= MAX_BOOKMARKS:
+                limited = True
+                continue
+            links = tweet.get("expanded_urls") or _TCO_RE.findall(tweet["text"])
+            summary = clean(tweet["text"]) if tweet["text"].strip() else "(no text)"
+            images = list(tweet.get("image_urls", []))
+            row = {"id": identifier, "author": tweet["author"], "url": tweet["url"],
+                   "is_video": tweet["is_video"], "video_media_type": tweet.get("video_media_type", ""),
+                   "summary": ("[VIDEO] " if tweet["is_video"] else "") + summary,
+                   "full_text": tweet["text"], "bookmarked_at": tweet.get("bookmarked_at"),
+                   "expanded_urls": list(dict.fromkeys(links)), "articles": [], "author_replies": [],
+                   "image_urls": images, "post_image_urls": list(images)}
+            row["category"], row["score"] = categorize_entry(row)
+            entries.append(row)
+            by_id[identifier] = row
+            processed_ids.add(identifier)
+            added_ids.add(identifier)
+            new_rows.append(row)
 
-            summary = clean(t["text"]) if t["text"].strip() else "(no text)"
-            if t["is_video"]:
-                summary = "[VIDEO] " + summary
+        # Capture the whole page before any thread, article, image, or video request.
+        # Missing enrichment fields are the maintenance queue's normal pending state.
+        if new_rows:
+            retry_page = cursor if page_issue else next_cursor
+            checkpoint("partial", page_issue or "enrichment_pending", resume_cursor or retry_page)
+            for index, row in enumerate(new_rows, 1):
+                repair_thread(session, tweetdetail_qid, row)
+                repair_entry_images(row)
+                repair_entry_videos(row, models)
+                row["category"], row["score"] = categorize_entry(row)
+                if index % 5 == 0:
+                    save_progress(progress)
+            print(f"[scraping] Saved {len(new_rows)} new bookmarks.")
 
-            tco_urls = _TCO_RE.findall(t["text"])
-            articles = []
-            for tco in tco_urls:
-                real_url, content, article_images = fetch_article(tco)
-                articles.append({
-                    "url": real_url,
-                    "content": content,
-                    "image_urls": article_images,
-                    "image_scan_complete": True,
-                })
-
-            author_replies = []
-            if tweetdetail_qid:
-                author_replies = fetch_author_replies(session, tweetdetail_qid, t["id"], t["author"])
-                if author_replies:
-                    time.sleep(1.0)
-
-            full_text_with_thread = t["text"]
-            if author_replies:
-                thread_parts = [f"[{i}/{len(author_replies)}] {r['text']}"
-                                for i, r in enumerate(author_replies, 1)]
-                full_text_with_thread += "\n\n--- THREAD ---\n\n" + "\n\n".join(thread_parts)
-
-            video_transcript = ""
-            video_transcript_status = ""
-            if t["is_video"]:
-                try:
-                    from faster_whisper import WhisperModel  # noqa: F811
-                    transcript, _whisper_model, transcribe_status = transcribe_x_video(t["url"], _whisper_model)
-                    if transcript:
-                        video_transcript = transcript
-                        full_text_with_thread += "\n\n--- VIDEO TRANSCRIPT ---\n\n" + transcript
-                    else:
-                        video_transcript_status = transcribe_status
-                except ImportError:
-                    pass
-                except Exception as e:
-                    dbg("scrape video transcribe error", str(e))
-
-            all_image_urls = list(t.get("image_urls", []))
-            for reply in author_replies:
-                for img in reply.get("image_urls", []):
-                    if img not in all_image_urls:
-                        all_image_urls.append(img)
-
-            entry = {
-                "id": t["id"],
-                "url": t["url"],
-                "author": t["author"],
-                "is_video": t["is_video"],
-                "summary": summary,
-                "full_text": full_text_with_thread,
-                "articles": articles,
-                "author_replies": author_replies,
-                "image_urls": all_image_urls,
-            }
-            entry["bookmarked_at"] = t.get("bookmarked_at")
-            image_attempted, images_saved = download_entry_images(entry)
-            if video_transcript:
-                entry["video_transcript"] = video_transcript
-                entry["video_transcript_status"] = "ok"
-                entry["video_transcript_checked_at"] = datetime.utcnow().isoformat() + "Z"
-            elif video_transcript_status:
-                entry["video_transcript_status"] = video_transcript_status
-                entry["video_transcript_checked_at"] = datetime.utcnow().isoformat() + "Z"
-
-            category, score = categorize_entry(entry)
-            entry["category"] = category
-            entry["score"] = score
-
-            entries.append(entry)
-            by_id[t["id"]] = entry
-            processed_ids.add(t["id"])
-
-            vid = " [VID]" if t["is_video"] else ""
-            unc = " [?]" if score == 0 else ""
-            scraped = f"  ({sum(1 for a in articles if a['content'])}/{len(articles)} links)" if articles else ""
-            image_note = f"  [{images_saved}/{image_attempted} images saved]" if image_attempted else ""
-            replies_note = f"  (+{len(author_replies)} replies)" if author_replies else ""
-            transcript_note = f"  [transcribed {len(video_transcript)} chars]" if video_transcript else ""
-            print(f"  [{len(entries):03d}]  @{t['author']:<22}  ->  {category}{vid}{unc}{scraped}{image_note}{replies_note}{transcript_note}")
-
-            if len(entries) % 5 == 0:
-                progress["processed_ids"] = list(processed_ids)
-                progress["entries"] = entries
-                progress["cursor"] = cursor
-                save_progress(progress)
-                write_markdown(entries)
-
-        if next_cursor and next_cursor in seen_cursors:
-            print("[info] X repeated a bookmark cursor. Stopping the scan.")
+        if limited and not full_scan:
+            checkpoint("limit", "max_bookmarks")
+            break
+        if cursor == resume_cursor:
+            resume_cursor = None
+        reached_old_head = bool(head_ids) and not remaining_head
+        if resume_cursor and not new_rows and (reached_old_head or seen_on_prior_scan) and resume_cursor not in seen_cursors:
+            # The head is caught up. Continue the interrupted scan at its stored page.
+            next_cursor, resume_cursor = resume_cursor, None
+        elif seen_on_prior_scan and not full_scan and not page_issue:
+            checkpoint("complete", "caught_up")
+            if not first_issue:
+                print("[info] Caught up with saved bookmarks.")
+            break
+        elif not next_cursor:
+            if limited:
+                checkpoint("limit", "max_bookmarks")
+            else:
+                checkpoint("complete", "end_of_timeline")
+            if not first_issue:
+                print("[info] Reached the end of the bookmark timeline.")
+            break
+        if next_cursor in seen_cursors:
+            checkpoint("partial", "repeated_cursor", restart=True)
             break
         seen_cursors.add(next_cursor)
         cursor = next_cursor
-        if not cursor:
-            print("[info] Reached end of bookmarks.")
-            break
-
+        if full_scan and len(seen_cursors) % 5 == 0:
+            checkpoint("partial", "scan_in_progress", cursor)
         time.sleep(DELAY_S)
-
-    progress["processed_ids"] = list(processed_ids)
-    progress["entries"] = entries
-    progress["cursor"] = cursor
-    save_progress(progress)
+    else:
+        checkpoint("limit", "max_bookmarks")
+    state = progress["bookmark_scan"]
+    if state["status"] != "complete":
+        print(f"[scraping] {state['status']}: {state['reason']}. Saved {len(entries)} bookmarks.")
     write_markdown(entries)
     return entries
 
@@ -2253,8 +2072,8 @@ def rescrape_articles(progress: dict) -> tuple:
                 n_tried += 1
                 print(f"  [{i+1:03d}] {art_url}")
                 content, image_urls = fetch_x_article_playwright(art_url)
-                entries[i]["articles"][j]["image_urls"] = image_urls
-                entries[i]["articles"][j]["image_scan_complete"] = True
+                art["image_urls"] = list(dict.fromkeys(art.get("image_urls", []) + image_urls))
+                art.update(bookmark_images.scan_fields(art_url, content, image_urls))
                 if content:
                     entries[i]["articles"][j]["content"] = content
                     n_fixed += 1
@@ -2269,132 +2088,95 @@ def rescrape_articles(progress: dict) -> tuple:
     return progress, n_tried, n_fixed
 
 
+def images_due(entry: dict) -> bool:
+    if next(bookmark_images.page_links(entry), None) or any(
+        bookmark_images.article_due(article) for article in entry.get("articles", [])
+    ):
+        return True
+    assets = {asset["url"]: asset for asset in entry.get("image_assets", [])}
+    issues = entry.get("image_issues", {})
+    return any(not bookmark_images.valid_asset(assets.get(source["url"], {}), BASE_DIR)
+               and bookmark_images.due(issues.get(source["url"])) for source in _entry_image_sources(entry))
+
+
+def repair_entry_images(entry: dict, *, verify=False) -> tuple[int, int, int]:
+    articles = entry.setdefault("articles", [])
+    articles.extend({"url": url, "content": "", "image_urls": []} for url in list(bookmark_images.page_links(entry)))
+    scans = 0
+    for article in articles:
+        if bookmark_images.article_due(article):
+            scans += bookmark_images.repair_article(article, fetch_article)
+    attempted, saved = download_entry_images(entry, verify=verify)
+    return scans, attempted, saved
+
+
 def download_all_images(progress: dict) -> tuple[dict, int, int, int]:
     entries = progress["entries"]
     article_scans = attempted = saved = 0
-    print("\n[images] Extracting article images and saving exact image bytes...\n")
+    print("[images] Checking saved files and repairing outstanding image sources.")
     try:
         for index, entry in enumerate(entries, 1):
-            for article in entry.get("articles", []):
-                if article.get("image_scan_complete"):
-                    continue
-                real_url, content, image_urls = fetch_article(article.get("url", ""))
-                article["url"] = real_url
-                if content and not article.get("content"):
-                    article["content"] = content
-                article["image_urls"] = image_urls
-                article["image_scan_complete"] = True
-                article_scans += 1
-            entry_attempted, entry_saved = download_entry_images(entry)
-            attempted += entry_attempted
-            saved += entry_saved
-            if entry_attempted or DEBUG:
-                print(
-                    f"  [{index:04d}/{len(entries):04d}] @{entry.get('author', 'unknown')}: "
-                    f"{entry_saved}/{entry_attempted} new images saved"
-                )
-            if index % 5 == 0:
+            scans, tried, new = repair_entry_images(entry, verify=True)
+            article_scans += scans
+            attempted += tried
+            saved += new
+            if (index % 10 == 0 and (scans or tried)) or index % 50 == 0:
                 save_progress(progress)
-    except KeyboardInterrupt:
+                print(f"[images] Checked {index}/{len(entries)}. Saved {saved} image(s).", flush=True)
+    finally:
         save_progress(progress)
-        print("\n[images] Interrupted; completed images and article scans are saved.")
-        raise
-    progress["entries"] = entries
+    issues = Counter(i["status"] for entry in entries for i in entry.get("image_issues", {}).values())
+    print("[images] Source status:", dict(issues))
     return progress, article_scans, attempted, saved
 
 
-def rescrape_replies(session, tweetdetail_qid: str, progress: dict) -> tuple:
-    entries = progress["entries"]
+def rescrape_replies(session, tweetdetail_qid: str, progress: dict, limit=None) -> tuple:
+    """Check never-scanned entries first, then resume outstanding pages and stale checks."""
+    pending = [entry for entry in progress["entries"] if thread_due(entry)]
+    pending.sort(key=lambda entry: entry.get("thread_scan", {}).get("checked_at", ""))
     n_tried = n_found = 0
-    print("\n[rescrape-replies] Scanning for entries without author replies...\n")
-
-    for i, entry in enumerate(entries):
-        if entry.get("author_replies"):
-            continue
-        tweet_id = entry.get("id", "")
-        author = entry.get("author", "")
-        if not tweet_id or not author:
-            continue
-
-        n_tried += 1
-        replies = fetch_author_replies(session, tweetdetail_qid, tweet_id, author)
-        entry["author_replies"] = replies
-
-        if replies:
-            n_found += 1
-            thread_parts = [f"[{idx}/{len(replies)}] {r['text']}"
-                            for idx, r in enumerate(replies, 1)]
-            full_text = entry.get("full_text", "")
-            if "\n\n--- THREAD ---\n\n" not in full_text:
-                entry["full_text"] = full_text + "\n\n--- THREAD ---\n\n" + "\n\n".join(thread_parts)
-            print(f"  [{i+1:03d}] @{author:<22} +{len(replies)} replies")
-        else:
-            print(f"  [{i+1:03d}] @{author:<22} (no thread)")
-
-        entries[i] = entry
-        if n_tried % 5 == 0:
-            progress["entries"] = entries
+    try:
+        for entry in pending[:limit]:
+            scan = repair_thread(session, tweetdetail_qid, entry)
+            n_tried += 1
+            n_found += bool(entry.get("author_replies"))
+            replies = entry.get("author_replies", [])
+            if n_tried % 5 == 0 or scan.get("resume"):
+                save_progress(progress)
+            print(f"[threads] {n_tried}/{len(pending)} {scan['status']} {scan['reason']} ({len(replies)} author posts)", flush=True)
+            if scan["reason"] == "rate_limited" or scan["reason"] in {"http_401", "http_403", "http_404"}:
+                break
+            time.sleep(1)
+    finally:
+        if n_tried:
             save_progress(progress)
-        time.sleep(1.0)
-
-    progress["entries"] = entries
     return progress, n_tried, n_found
 
 
-def _is_terminal_transcribe_status(status: str) -> bool:
-    return any(str(status or "").startswith(prefix) for prefix in TERMINAL_TRANSCRIBE_PREFIXES)
+def videos_due(entry, retry_skips=False):
+    return next(video_tools.targets(entry, retry_skips, _int_config("transcribe_max_seconds", 1800)), None) is not None
 
 
-def _needs_video_transcription(entry: dict, retry_skips: bool = False) -> bool:
-    if not entry.get("is_video") or entry.get("video_transcript"):
-        return False
-    status = entry.get("video_transcript_status", "")
-    if retry_skips:
-        return True
-    return not _is_terminal_transcribe_status(status)
+def repair_entry_videos(entry, models=None, retry_skips=False, limit=0, checkpoint=None):
+    return video_tools.repair(entry, models if models is not None else {}, transcribe_x_video,
+                              retry_skips, _int_config("transcribe_max_seconds", 1800), limit, checkpoint)
 
 
-def transcribe_videos(progress: dict, retry_skips: bool = False) -> tuple:
-    entries = progress["entries"]
-    n_tried = n_transcribed = 0
-    whisper_model = None
+def transcribe_videos(progress, retry_skips=False):
+    models = {}
+    tried = complete = 0
     limit = _int_config("transcribe_limit", 0)
-    print("\n[transcribe] Scanning for untranscribed X videos...\n")
-
-    for i, entry in enumerate(entries):
-        if not _needs_video_transcription(entry, retry_skips=retry_skips):
-            continue
-        tweet_url = entry.get("url", "")
-        if not tweet_url:
-            continue
-
-        n_tried += 1
-        print(f"  [{n_tried:03d}] @{entry.get('author', '?'):<22} ", end="", flush=True)
-
-        transcript, whisper_model, transcribe_status = transcribe_x_video(tweet_url, whisper_model)
-        if transcript:
-            entry["video_transcript"] = transcript
-            entry["video_transcript_status"] = "ok"
-            entry["video_transcript_checked_at"] = datetime.utcnow().isoformat() + "Z"
-            n_transcribed += 1
-            full_text = entry.get("full_text", "")
-            if "\n\n--- VIDEO TRANSCRIPT ---\n\n" not in full_text:
-                entry["full_text"] = full_text + "\n\n--- VIDEO TRANSCRIPT ---\n\n" + transcript
-            print(f"OK {len(transcript)} chars")
-        else:
-            entry["video_transcript_status"] = transcribe_status
-            entry["video_transcript_checked_at"] = datetime.utcnow().isoformat() + "Z"
-            print(f"-- {transcribe_status}")
-
-        entries[i] = entry
-        progress["entries"] = entries
-        save_progress(progress)
-        if limit and n_tried >= limit:
+    for entry in progress["entries"]:
+        n, saved = repair_entry_videos(entry, models, retry_skips, limit - tried if limit else 0,
+                                       checkpoint=lambda: save_progress(progress))
+        if n:
+            tried += n
+            complete += saved
+            print(f"[transcribe] {tried} checked, {complete} transcripts saved", flush=True)
+        if limit and tried >= limit:
             break
-        time.sleep(1.0)
+    return progress, tried, complete, models.get("whisper")
 
-    progress["entries"] = entries
-    return progress, n_tried, n_transcribed, whisper_model
 
 
 # ─────────────────────────────────────────
@@ -2624,6 +2406,10 @@ def write_raw_markdown(entries: list):
                 reply_text = reply.get("text", "").strip()
                 if reply_text:
                     lines.append(f"[{idx}] {reply_text}\n\n")
+                if reply.get("is_video"):
+                    status = video_tools.native_status(reply)
+                    text = _safe_markdown_body(reply.get("video_transcript", ""))
+                    lines.append(f"**Reply video ({status})** {reply.get('url', '')}\n\n{text}\n\n")
 
         video_transcript = (item.get("video_transcript") or "").strip()
         if video_transcript:
@@ -2631,11 +2417,15 @@ def write_raw_markdown(entries: list):
             lines.append(f"{video_transcript}\n\n")
 
         for art in item.get("articles", []):
+            art = video_tools.public_article(art)
+            if video_tools.youtube_id(art.get("url", "")) and not art.get("content"):
+                lines.append(f"**YouTube captions** { art['url'] } — { art['transcript_status'] }\n\n")
+                continue
             content = (art.get("content") or "").strip()
             if not content:
                 continue
             art_url = art.get("url", "")
-            is_yt = "youtube.com" in art_url or "youtu.be" in art_url
+            is_yt = bool(video_tools.youtube_id(art_url))
             label = "**YouTube transcript:**" if is_yt else "**Linked article:**"
             lines.append(f"{label} {art_url}\n\n")
             lines.append(f"{content}\n\n")
@@ -2742,6 +2532,10 @@ def demo_mode():
                     lines.append("**Author's thread:**\n\n")
                 lines.append(f"{idx}. {_safe_markdown_body(reply.get('text', ''))}\n\n")
             for art in item.get("articles", []):
+                art = video_tools.public_article(art)
+                if video_tools.youtube_id(art.get("url", "")) and not art.get("content"):
+                    lines.append(f"**YouTube captions** { art['url'] } — { art['transcript_status'] }\n\n")
+                    continue
                 if art.get("content"):
                     content = _safe_markdown_body(art["content"])
                     lines.append(f"**Linked article:** {art['url']}\n\n{content}\n\n")
@@ -3172,6 +2966,9 @@ Add --debug for verbose output.
         """,
     )
     parser.add_argument("--reset", action="store_true", help="Wipe progress and start fresh")
+    parser.add_argument("--check-gaps", action="store_true", help="Report saved thread and media checks")
+    parser.add_argument("--repair-gaps", action="store_true", help="Retry due thread and media checks on saved bookmarks")
+    parser.add_argument("--repair-limit", type=int, help="Limit the number of bookmarks checked in one repair pass")
     parser.add_argument("--backfill-bookmark-dates", action="store_true",
                         help="Scan older bookmark pages to recover original save dates")
     parser.add_argument("--rebuild", action="store_true", help="Rebuild organized Markdown and JSON from saved data")
@@ -3185,7 +2982,7 @@ Add --debug for verbose output.
     parser.add_argument("--rescrape-replies", action="store_true", dest="rescrape_replies",
                         help="Backfill author thread replies for existing entries")
     parser.add_argument("--transcribe-videos", action="store_true", dest="transcribe_videos",
-                        help="Transcribe X native videos (GPU if available, CPU fallback)")
+                        help="Repair X post videos, author reply videos and YouTube transcripts")
     parser.add_argument("--transcribe-limit", type=int, default=None,
                         help="Maximum X videos to attempt in this run (default: config/0 = no limit)")
     parser.add_argument("--transcribe-max-seconds", type=int, default=None,
@@ -3196,8 +2993,8 @@ Add --debug for verbose output.
                         help="Seconds before one X video metadata probe times out")
     parser.add_argument("--transcribe-socket-timeout", type=int, default=None,
                         help="yt-dlp socket timeout for X video requests")
-    parser.add_argument("--retry-transcribe-skips", action="store_true",
-                        help="Retry videos previously marked no_audio/no_video/empty/too long")
+    parser.add_argument("--retry-transcribe-skips", "--retry-video-failures", dest="retry_transcribe_skips", action="store_true",
+                        help="Retry recent failures now. The configured duration cap still applies.")
     parser.add_argument("--download-images", action="store_true", dest="download_images",
                         help="Backfill exact tweet, author-thread, and article images")
     parser.add_argument("--vision", action="store_true",
@@ -3276,6 +3073,15 @@ Add --debug for verbose output.
         cmd_schedule(hhmm)
         return
 
+    if args.repair_limit is not None and args.repair_limit < 0:
+        parser.error("--repair-limit must be zero or positive")
+    if args.check_gaps:
+        print(coverage_text(load_progress()["entries"]))
+        return
+    if args.repair_gaps:
+        repair_archive(sys.modules[__name__], args.repair_limit)
+        return
+
     if args.morning:
         # --morning: full scrape + raw regeneration, designed for scheduled runs.
         # Step 1: scrape (same path as default run, no flags).
@@ -3308,7 +3114,12 @@ Add --debug for verbose output.
             print(f"[query] Bookmarks: {query_id}")
             print(f"[query] TweetDetail: {tweetdetail_qid or 'NOT FOUND (replies disabled)'}\n")
             scrape(session, query_id, user_id, morning_progress, tweetdetail_qid=tweetdetail_qid)
-            scrape_ok = True
+            maintain(sys.modules[__name__], morning_progress, session, tweetdetail_qid,
+                     limit=8 if args.repair_limit is None else args.repair_limit)
+            scan = morning_progress.get("bookmark_scan", {})
+            scrape_ok = scan.get("status") != "partial"
+            if not scrape_ok:
+                print(f"[morning] Bookmark discovery is incomplete ({scan.get('reason')}).")
         except KeyboardInterrupt:
             print("\n[morning] Interrupted. Saving progress...")
             save_progress(morning_progress)
@@ -3327,6 +3138,8 @@ Add --debug for verbose output.
             print("[morning] Done.")
         else:
             print("[morning] No entries in progress — bookmarks_raw.md not written.")
+        if not scrape_ok:
+            raise SystemExit(2)
         return
 
     if args.demo:
@@ -3454,11 +3267,11 @@ Add --debug for verbose output.
             return
         with open(PROGRESS_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        n_videos = sum(1 for e in data["entries"] if _needs_video_transcription(e, retry_skips=args.retry_transcribe_skips))
+        n_videos = sum(1 for e in data["entries"] if videos_due(e, args.retry_transcribe_skips))
         if n_videos == 0:
-            print("[transcribe-videos] No untranscribed videos found.")
+            print("[transcribe-videos] No video checks are due with the current settings.")
             return
-        print(f"[transcribe-videos] {n_videos} videos to transcribe.\n")
+        print(f"[transcribe-videos] {n_videos} bookmarks have video checks due.\n")
         max_seconds = _int_config("transcribe_max_seconds", 0)
         limit = _int_config("transcribe_limit", 0)
         if max_seconds:
@@ -3539,12 +3352,19 @@ Add --debug for verbose output.
             session, query_id, user_id, progress, tweetdetail_qid=tweetdetail_qid,
             backfill_dates=args.backfill_bookmark_dates,
         )
+        if not args.backfill_bookmark_dates:
+            maintain(sys.modules[__name__], progress, session, tweetdetail_qid,
+                     limit=8 if args.repair_limit is None else args.repair_limit)
     except KeyboardInterrupt:
         print("\n[paused] Progress saved.")
         save_progress(progress)
         write_markdown(progress["entries"])
-        entries = progress["entries"]
+        raise SystemExit(130)
 
+    scan = progress.get("bookmark_scan", {})
+    if scan.get("status") == "partial":
+        print(f"[partial] Saved {len(entries)} bookmarks. Discovery is incomplete ({scan.get('reason')}).")
+        raise SystemExit(2)
     n = len(entries)
     print(f"\n{'=' * 58}")
     print(f"  Done. {n} bookmarks scraped.")
@@ -3555,4 +3375,8 @@ Add --debug for verbose output.
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] in (["--check-gaps"], ["--doctor"], ["--schedule-status"], ["-h"], ["--help"]):
+        main()
+    else:
+        with archive_lock(PROGRESS_FILE):
+            main()

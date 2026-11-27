@@ -9,6 +9,8 @@ bookmarks_output.json
 bookmarks_raw.md
 FOR_YOU.md
 bookmarks_progress.json
+*.json.lock
+bookmarks_*.tmp
 bookmarks_embeddings.json
 bookmark_assets/
 demo_output.md
